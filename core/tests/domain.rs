@@ -225,3 +225,17 @@ fn deleted_entries_never_match() {
     v.deleted.insert(e.id, e);
     assert!(match_entries(&v, "https://example.com").is_empty());
 }
+
+#[test]
+fn empty_label_hosts_never_match() {
+    let v = vault(vec![entry(
+        1,
+        "Fake",
+        &["https://paypal..com", "https://.com"],
+    )]);
+    assert!(match_entries(&v, "https://evil..com").is_empty());
+    assert!(match_entries(&v, "https://paypal..com").is_empty());
+    assert!(match_entries(&v, "https://.com").is_empty());
+    let v = vault(vec![entry(1, "Real", &["https://paypal.com"])]);
+    assert!(match_entries(&v, "https://paypal..com").is_empty());
+}

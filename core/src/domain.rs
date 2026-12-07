@@ -39,11 +39,12 @@ fn parse(raw: &str) -> Option<Parsed> {
     match url.scheme() {
         "http" | "https" => {
             let host = match url.host()? {
-                Host::Domain(d) => d.trim_end_matches('.').to_ascii_lowercase(),
+                Host::Domain(d) => d.strip_suffix('.').unwrap_or(d).to_ascii_lowercase(),
                 Host::Ipv4(ip) => ip.to_string(),
                 Host::Ipv6(ip) => format!("[{ip}]"),
             };
-            if host.is_empty() {
+            // Empty labels (`a..com`, `.com`) would let psl yield a suffix-wide key.
+            if host.split('.').any(str::is_empty) {
                 return None;
             }
             let key = key_for_host(&host);
