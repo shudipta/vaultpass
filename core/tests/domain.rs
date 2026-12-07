@@ -47,6 +47,7 @@ fn registrable_domain_basics() {
     assert_eq!(r("www.google.com/login"), Some("google.com".into()));
     assert_eq!(r("localhost:3000"), Some("localhost".into()));
     assert_eq!(r("https://localhost/"), Some("localhost".into()));
+    assert_eq!(r("https://localhost./"), Some("localhost".into()));
     assert_eq!(r("https://github.io"), Some("github.io".into()));
     assert_eq!(r("https://a.github.io"), Some("a.github.io".into()));
     assert_eq!(r("https://10.0.0.1:99/"), Some("10.0.0.1".into()));
@@ -62,6 +63,10 @@ fn registrable_domain_basics() {
         "javascript:alert(1)",
         "file:///etc/passwd",
         "mailto:a@b.com",
+        "https://google..com",
+        "https://.com",
+        "https://..com",
+        "https://google.com..",
         "ftp://example.com",
         "data:text/html,hi",
         "https://",
