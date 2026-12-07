@@ -3,6 +3,7 @@
 
 pub mod crypto;
 pub mod error;
+pub mod format;
 pub mod generator;
 pub mod hlc;
 pub mod merge;

@@ -35,6 +35,10 @@ impl Key32 {
         Ok(Key32(k))
     }
 
+    pub fn from_bytes(bytes: &[u8; 32]) -> Key32 {
+        Key32(Zeroizing::new(*bytes))
+    }
+
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
@@ -101,9 +105,20 @@ pub fn derive_kek(password: &str, salt: &[u8; 16], params: &KdfParams) -> Result
 
 /// Encrypts: returns `nonce(24) || ciphertext || tag`.
 pub fn seal(key: &Key32, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-    let cipher = XChaCha20Poly1305::new(key.as_bytes().into());
     let mut nonce = [0u8; NONCE_LEN];
     fill_random(&mut nonce)?;
+    seal_with_nonce(key, plaintext, aad, nonce)
+}
+
+/// Like [`seal`] with a caller-chosen nonce. Reusing a nonce under one key breaks
+/// the cipher; only the format module (test vectors) calls this.
+pub(crate) fn seal_with_nonce(
+    key: &Key32,
+    plaintext: &[u8],
+    aad: &[u8],
+    nonce: [u8; NONCE_LEN],
+) -> Result<Vec<u8>> {
+    let cipher = XChaCha20Poly1305::new(key.as_bytes().into());
     let ct = cipher
         .encrypt(
             &XNonce::from(nonce),
