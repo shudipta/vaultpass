@@ -1,0 +1,123 @@
+use std::collections::BTreeMap;
+use uuid::Uuid;
+use vaultpass_core::generator::GenRule;
+use vaultpass_core::hlc::{Hlc, HlcClock};
+use vaultpass_core::model::{Conflict, Entry, Field, FieldName, SiteRule, Vault};
+
+fn hlc(wall_ms: u64) -> Hlc {
+    Hlc {
+        wall_ms,
+        counter: 0,
+        device: Uuid::nil(),
+    }
+}
+
+fn field<T>(value: T) -> Field<T> {
+    Field { value, hlc: hlc(1) }
+}
+
+fn entry(password: &str) -> Entry {
+    Entry {
+        id: Uuid::new_v4(),
+        title: field("Example".to_string()),
+        urls: field(vec!["https://example.com".to_string()]),
+        username: field("alice".to_string()),
+        password: field(password.to_string()),
+        notes: field(String::new()),
+        created_at_ms: 1,
+        password_history: vec![],
+        conflicts: vec![],
+    }
+}
+
+#[test]
+fn hlc_monotonic_when_wall_goes_backwards() {
+    let mut c = HlcClock::new(Uuid::new_v4());
+    let a = c.now(1000);
+    let b = c.now(500);
+    assert!(b > a);
+}
+
+#[test]
+fn hlc_after_observe_exceeds_seen() {
+    let mut c = HlcClock::new(Uuid::new_v4());
+    let seen = Hlc {
+        wall_ms: 2_208_988_800_000,
+        counter: 7,
+        device: Uuid::from_u128(u128::MAX),
+    };
+    c.observe(&seen);
+    assert!(c.now(1000) > seen);
+}
+
+#[test]
+fn hlc_counter_overflow_does_not_panic() {
+    let mut c = HlcClock::new(Uuid::new_v4());
+    let seen = Hlc {
+        wall_ms: 10,
+        counter: u32::MAX,
+        device: Uuid::nil(),
+    };
+    c.observe(&seen);
+    assert!(c.now(5) > seen);
+}
+
+#[test]
+fn set_password_keeps_last_five() {
+    let mut e = entry("p0");
+    for i in 1..=7 {
+        e.set_password(format!("p{i}"), hlc(10 + i));
+    }
+    assert_eq!(e.password.value, "p7");
+    assert_eq!(e.password_history.len(), 5);
+    assert_eq!(e.password_history[0].password, "p2");
+    assert_eq!(e.password_history[4].password, "p6");
+    assert_eq!(e.max_hlc(), &hlc(17));
+}
+
+#[test]
+fn vault_cbor_roundtrip() {
+    let mut e = entry("secret");
+    e.conflicts.push(Conflict {
+        field: FieldName::Notes,
+        value: "x".into(),
+        hlc: hlc(3),
+    });
+    let mut v = Vault::default();
+    v.entries.insert(e.id, e);
+    v.site_rules.insert(
+        "example.com".into(),
+        SiteRule {
+            domain: "example.com".into(),
+            rule: GenRule {
+                length: 20,
+                upper: true,
+                lower: true,
+                digits: true,
+                symbols: true,
+                symbol_set: "!@#".into(),
+                exclude_lookalikes: false,
+            },
+            hlc: hlc(2),
+        },
+    );
+    v.tombstones = BTreeMap::from([(Uuid::new_v4(), hlc(9))]);
+    let mut buf = Vec::new();
+    ciborium::into_writer(&v, &mut buf).unwrap();
+    let back: Vault = ciborium::from_reader(buf.as_slice()).unwrap();
+    assert_eq!(v, back);
+}
+
+#[test]
+fn entry_debug_hides_password() {
+    let mut e = entry("hunter2-secret");
+    e.set_password("newer-secret".into(), hlc(5));
+    let s = format!("{e:?}");
+    assert!(!s.contains("hunter2-secret"));
+    assert!(!s.contains("newer-secret"));
+    assert!(s.contains("Example"));
+    let f = format!("{:?}", e.password);
+    assert!(!f.contains("newer-secret"));
+    let h = format!("{:?}", e.password_history);
+    assert!(!h.contains("hunter2-secret"));
+}

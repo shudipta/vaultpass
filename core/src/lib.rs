@@ -3,5 +3,8 @@
 
 pub mod crypto;
 pub mod error;
+pub mod generator;
+pub mod hlc;
+pub mod model;
 
 pub use error::{Result, VpError};
