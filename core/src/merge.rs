@@ -5,8 +5,10 @@
 //! wrote it. Merging keeps every frontier value the other side has not seen, drops values
 //! the other side saw and superseded (an informed edit, or a dismissed conflict), picks
 //! the highest `(hlc, value)` as the winner and records the rest. Sequential edits never
-//! conflict; concurrent edits do. The result is commutative, associative and idempotent
-//! as long as every edit's `hlc` is from a clock that observed what it overwrote.
+//! conflict; concurrent edits do. A tombstone deletes an entry only if the deleter had
+//! seen every edit in it; dead entries are kept in [`Vault::deleted`] until the tombstone
+//! is pruned. The result is commutative, associative and idempotent as long as every
+//! edit's `hlc` is from a clock that observed what it overwrote.
 
 use std::collections::BTreeSet;
 
@@ -15,7 +17,7 @@ use zeroize::Zeroize;
 
 use crate::hlc::Hlc;
 use crate::model::{
-    normalize_history, Conflict, Entry, Field, FieldName, HistoryItem, SiteRule, Vault,
+    join_vv, normalize_history, Conflict, Entry, Field, FieldName, HistoryItem, SiteRule, Vault,
     VersionVector,
 };
 
@@ -29,10 +31,12 @@ pub fn merge(a: &Vault, b: &Vault, now_ms: u64) -> Vault {
     let mut out = Vault::default();
 
     let mut tombstones = a.tombstones.clone();
-    for (id, h) in &b.tombstones {
-        let t = tombstones.entry(*id).or_insert(*h);
-        if h > t {
-            *t = *h;
+    for (id, tb) in &b.tombstones {
+        match tombstones.get_mut(id) {
+            Some(t) => t.join(tb),
+            None => {
+                tombstones.insert(*id, tb.clone());
+            }
         }
     }
 
@@ -49,8 +53,8 @@ pub fn merge(a: &Vault, b: &Vault, now_ms: u64) -> Vault {
         };
         let merged = versions.fold(merge_entry(first, first), |acc, e| merge_entry(&acc, e));
         match tombstones.get(&id) {
-            Some(t) if merged.max_hlc() <= t => {
-                if t.wall_ms >= cutoff {
+            Some(t) if t.covers(&merged) => {
+                if t.hlc.wall_ms >= cutoff {
                     out.deleted.insert(id, merged);
                 }
             }
@@ -60,7 +64,7 @@ pub fn merge(a: &Vault, b: &Vault, now_ms: u64) -> Vault {
         }
     }
 
-    tombstones.retain(|_, t| t.wall_ms >= cutoff);
+    tombstones.retain(|_, t| t.hlc.wall_ms >= cutoff);
     out.tombstones = tombstones;
 
     out.site_rules = a.site_rules.clone();
@@ -133,7 +137,9 @@ fn merge_entry(a: &Entry, b: &Entry) -> Entry {
     }
 }
 
-/// Merge one non-password field; losing values that differ from the winner become conflicts.
+/// Merge one non-password field; every other surviving frontier value becomes a conflict.
+/// Values equal to the winner are kept too (their edit identity matters for later
+/// merges); [`Entry::open_conflicts`] hides them from the user.
 fn merge_register<T: RegisterValue>(
     name: FieldName,
     a: &Entry,
@@ -142,7 +148,7 @@ fn merge_register<T: RegisterValue>(
     conflicts: &mut Vec<Conflict>,
 ) -> Field<T> {
     let (field, losers) = resolve(get(a), &a.conflicts, get(b), &b.conflicts, name);
-    for l in losers.iter().filter(|l| l.value != field.value) {
+    for l in &losers {
         conflicts.push(Conflict {
             field: name,
             value: l.value.to_text(),
@@ -253,10 +259,7 @@ fn resolve<T: RegisterValue>(
     kept.dedup();
 
     let mut vv = fa.vv.clone();
-    for (d, n) in &fb.vv {
-        let m = vv.entry(*d).or_insert(0);
-        *m = (*m).max(*n);
-    }
+    join_vv(&mut vv, &fb.vv);
     let field = match kept.pop() {
         Some(w) => Field {
             value: w.value.clone(),

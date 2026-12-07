@@ -154,6 +154,42 @@ impl fmt::Debug for Entry {
 }
 
 impl Entry {
+    /// Every field's name, version vector and timestamp.
+    pub fn field_versions(&self) -> [(FieldName, &VersionVector, &Hlc); 5] {
+        [
+            (FieldName::Title, &self.title.vv, &self.title.hlc),
+            (FieldName::Urls, &self.urls.vv, &self.urls.hlc),
+            (FieldName::Username, &self.username.vv, &self.username.hlc),
+            (FieldName::Password, &self.password.vv, &self.password.hlc),
+            (FieldName::Notes, &self.notes.vv, &self.notes.hlc),
+        ]
+    }
+
+    /// Conflicts to show the user: one per `(field, value)` (latest hlc), leaving out
+    /// values equal to the field's current value. `conflicts` itself may hold several
+    /// edits per value; merge needs each edit's identity.
+    pub fn open_conflicts(&self) -> Vec<&Conflict> {
+        let mut open: Vec<&Conflict> = self
+            .conflicts
+            .iter()
+            .filter(|c| !self.is_current(c))
+            .collect();
+        open.sort_by(|x, y| (x.field, &x.value, y.hlc).cmp(&(y.field, &y.value, x.hlc)));
+        open.dedup_by(|later, kept| later.field == kept.field && later.value == kept.value);
+        open.sort_by(|x, y| (x.hlc, x.field, &x.value).cmp(&(y.hlc, y.field, &y.value)));
+        open
+    }
+
+    fn is_current(&self, c: &Conflict) -> bool {
+        match c.field {
+            FieldName::Title => c.value == self.title.value,
+            FieldName::Urls => c.value == self.urls.value.join("\n"),
+            FieldName::Username => c.value == self.username.value,
+            FieldName::Password => c.value == self.password.value,
+            FieldName::Notes => c.value == self.notes.value,
+        }
+    }
+
     /// Latest timestamp among all fields.
     pub fn max_hlc(&self) -> &Hlc {
         [
@@ -198,6 +234,60 @@ pub(crate) fn normalize_history(h: &mut Vec<HistoryItem>) {
     }
 }
 
+/// Pointwise maximum of two version vectors.
+pub(crate) fn join_vv(a: &mut VersionVector, b: &VersionVector) {
+    for (d, n) in b {
+        let m = a.entry(*d).or_insert(0);
+        *m = (*m).max(*n);
+    }
+}
+
+fn vv_le(a: &VersionVector, b: &VersionVector) -> bool {
+    a.iter().all(|(d, n)| b.get(d).copied().unwrap_or(0) >= *n)
+}
+
+/// Marks a deleted entry: when, and which edits (per field) the deleting device had seen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tombstone {
+    /// Deletion time; used for 180-day pruning.
+    pub hlc: Hlc,
+    /// Each field's version vector as the deleting device saw it.
+    pub seen: BTreeMap<FieldName, VersionVector>,
+}
+
+impl Tombstone {
+    /// Tombstone for deleting `entry` (as this device currently holds it) at `hlc`.
+    pub fn new(entry: &Entry, hlc: Hlc) -> Self {
+        Self {
+            hlc,
+            seen: entry
+                .field_versions()
+                .into_iter()
+                .map(|(name, vv, _)| (name, vv.clone()))
+                .collect(),
+        }
+    }
+
+    /// True if the deleter had seen every edit in `entry`, i.e. it stays deleted.
+    /// An edit the deleter had not seen (concurrent or later) resurrects the entry.
+    /// Fields without version data fall back to comparing timestamps.
+    pub fn covers(&self, entry: &Entry) -> bool {
+        let empty = VersionVector::new();
+        entry.field_versions().into_iter().all(|(name, vv, hlc)| {
+            vv_le(vv, self.seen.get(&name).unwrap_or(&empty))
+                && (!vv.is_empty() || *hlc <= self.hlc)
+        })
+    }
+
+    /// Combine two tombstones for the same entry: max hlc, pointwise max snapshots.
+    pub fn join(&mut self, other: &Tombstone) {
+        self.hlc = self.hlc.max(other.hlc);
+        for (name, vv) in &other.seen {
+            join_vv(self.seen.entry(*name).or_default(), vv);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiteRule {
     pub domain: String,
@@ -210,8 +300,8 @@ pub struct Vault {
     /// Live entries.
     pub entries: BTreeMap<Uuid, Entry>,
     pub site_rules: BTreeMap<String, SiteRule>,
-    pub tombstones: BTreeMap<Uuid, Hlc>,
-    /// Entries a merge found deleted (`max_hlc() <= tombstone`). Kept, hidden, until the
+    pub tombstones: BTreeMap<Uuid, Tombstone>,
+    /// Entries a merge found deleted ([`Tombstone::covers`]). Kept, hidden, until the
     /// tombstone is pruned so a later edit that resurrects the entry merges with all
     /// known edits regardless of sync order. Not shown to the user.
     #[serde(default)]

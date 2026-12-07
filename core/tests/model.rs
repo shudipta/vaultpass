@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 use vaultpass_core::generator::GenRule;
 use vaultpass_core::hlc::{Hlc, HlcClock};
-use vaultpass_core::model::{Conflict, Entry, Field, FieldName, SiteRule, Vault};
+use vaultpass_core::model::{Conflict, Entry, Field, FieldName, SiteRule, Tombstone, Vault};
 
 fn hlc(wall_ms: u64) -> Hlc {
     Hlc {
@@ -102,7 +102,8 @@ fn vault_cbor_roundtrip() {
             hlc: hlc(2),
         },
     );
-    v.tombstones = BTreeMap::from([(Uuid::new_v4(), hlc(9))]);
+    let t = Tombstone::new(&v.entries.values().next().unwrap().clone(), hlc(9));
+    v.tombstones = BTreeMap::from([(Uuid::new_v4(), t)]);
     let mut buf = Vec::new();
     ciborium::into_writer(&v, &mut buf).unwrap();
     let back: Vault = ciborium::from_reader(buf.as_slice()).unwrap();
@@ -154,4 +155,41 @@ fn set_password_lists_each_old_password_once() {
         .collect();
     assert_eq!(h, ["p1", "p0"]);
     assert_eq!(e.password_history[1].replaced_at, hlc(12));
+}
+
+#[test]
+fn open_conflicts_dedupes_and_hides_current_value() {
+    let mut e = entry("pw");
+    e.notes.value = "current".into();
+    for (v, w) in [("current", 2), ("other", 3), ("other", 4)] {
+        e.conflicts.push(Conflict {
+            field: FieldName::Notes,
+            value: v.into(),
+            hlc: hlc(w),
+            seq: w,
+        });
+    }
+    let open = e.open_conflicts();
+    assert_eq!(open.len(), 1);
+    assert_eq!((open[0].value.as_str(), open[0].hlc), ("other", hlc(4)));
+}
+
+#[test]
+fn tombstone_covers_only_seen_edits() {
+    let d = Uuid::from_u128(9);
+    let at = |w| Hlc {
+        wall_ms: w,
+        counter: 0,
+        device: d,
+    };
+    let mut e = entry("p0");
+    e.title = Field::new("t".into(), at(1));
+    let t = Tombstone::new(&e, at(5));
+    assert!(t.covers(&e));
+    e.title.edit("t2".into(), at(2)); // lower hlc than the delete, but unseen
+    assert!(!t.covers(&e));
+    let mut t2 = Tombstone::new(&e, at(6));
+    t2.join(&t);
+    assert!(t2.covers(&e));
+    assert_eq!(t2.hlc, at(6));
 }

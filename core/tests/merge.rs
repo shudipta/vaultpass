@@ -3,7 +3,7 @@ use uuid::Uuid;
 use vaultpass_core::generator::GenRule;
 use vaultpass_core::hlc::{Hlc, HlcClock};
 use vaultpass_core::merge::merge;
-use vaultpass_core::model::{Entry, Field, FieldName, SiteRule, Vault};
+use vaultpass_core::model::{Entry, Field, FieldName, SiteRule, Tombstone, Vault};
 
 const DAY_MS: u64 = 86_400_000;
 const T0: u64 = 1_796_000_000_000; // late 2026
@@ -32,8 +32,8 @@ fn observe_all(clock: &mut HlcClock, v: &Vault) {
     for e in v.entries.values().chain(v.deleted.values()) {
         clock.observe(e.max_hlc());
     }
-    for h in v.tombstones.values() {
-        clock.observe(h);
+    for t in v.tombstones.values() {
+        clock.observe(&t.hlc);
     }
     for r in v.site_rules.values() {
         clock.observe(&r.hlc);
@@ -78,10 +78,22 @@ fn both_ways(a: &Vault, b: &Vault) -> Vault {
     ab
 }
 
+/// Delete as a device would: tombstone records what this device had seen of the entry.
 fn delete(d: &mut Dev, id: Uuid, wall: u64) {
-    d.vault.entries.remove(&id);
     let h = d.clock.now(wall);
-    d.vault.tombstones.insert(id, h);
+    if let Some(e) = d.vault.entries.remove(&id) {
+        let mut t = Tombstone::new(&e, h);
+        if let Some(old) = d.vault.tombstones.get(&id) {
+            t.join(old);
+        }
+        d.vault.tombstones.insert(id, t);
+    }
+}
+
+/// `to` syncs from `from`: observe its clocks, then merge.
+fn sync(from: &Dev, to: &mut Dev) {
+    observe_all(&mut to.clock, &from.vault);
+    to.vault = merge(&to.vault, &from.vault, T0);
 }
 
 #[test]
@@ -133,6 +145,7 @@ fn same_field_notes_loser_goes_to_conflicts() {
     let e = &m.entries[&id];
     assert_eq!(e.notes.value, "from b");
     assert_eq!(e.conflicts.len(), 1);
+    assert_eq!(e.open_conflicts().len(), 1);
     assert_eq!(e.conflicts[0].field, FieldName::Notes);
     assert_eq!(e.conflicts[0].value, "from a");
     assert_eq!(e.conflicts[0].hlc, ha);
@@ -141,13 +154,60 @@ fn same_field_notes_loser_goes_to_conflicts() {
 
 #[test]
 fn delete_beats_older_edit() {
+    // B had seen A's edit when it deleted the entry.
     let (mut a, mut b, id) = two_devices();
     let h = a.clock.now(T0 + 10);
     entry_mut(&mut a, id).title.edit("edited".into(), h);
+    sync(&a, &mut b);
     delete(&mut b, id, T0 + 20);
     let m = both_ways(&a.vault, &b.vault);
     assert!(!m.entries.contains_key(&id));
+    assert!(m.deleted.contains_key(&id));
     assert!(m.tombstones.contains_key(&id));
+}
+
+#[test]
+fn concurrent_edit_survives_later_delete() {
+    // A changes the password without seeing the delete; B's clock is ahead.
+    let (mut a, mut b, id) = two_devices();
+    let h1 = a.clock.now(T0 + 10);
+    entry_mut(&mut a, id).set_password("new secret".into(), h1);
+    delete(&mut b, id, T0 + 5_000);
+    assert!(b.vault.tombstones[&id].hlc > h1);
+    let m = both_ways(&a.vault, &b.vault);
+    let e = &m.entries[&id];
+    assert_eq!(e.password.value, "new secret");
+    assert!(m.deleted.is_empty());
+}
+
+#[test]
+fn concurrent_equal_values_are_order_independent() {
+    let (mut x, mut y, id) = two_devices();
+    let mut z = Dev {
+        clock: HlcClock::new(device(3)),
+        vault: x.vault.clone(),
+    };
+    observe_all(&mut z.clock, &x.vault);
+    let h = x.clock.now(T0 + 10);
+    entry_mut(&mut x, id).notes.edit("same".into(), h);
+    let h = y.clock.now(T0 + 20);
+    entry_mut(&mut y, id).notes.edit("same".into(), h);
+    let h = z.clock.now(T0 + 30);
+    entry_mut(&mut z, id).notes.edit("z".into(), h);
+    let (a, b, c) = (&x.vault, &y.vault, &z.vault);
+    let left = merge(&merge(a, b, T0), c, T0);
+    let right = merge(a, &merge(b, c, T0), T0);
+    let other = merge(&merge(a, c, T0), b, T0);
+    assert_eq!(left, right);
+    assert_eq!(left, other);
+    let e = &left.entries[&id];
+    assert_eq!(e.notes.value, "z");
+    let open = e.open_conflicts();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].value, "same");
+    // Two equal concurrent edits alone show no conflict.
+    let xy = both_ways(a, b);
+    assert!(xy.entries[&id].open_conflicts().is_empty());
 }
 
 #[test]
@@ -298,7 +358,7 @@ fn site_rule_higher_hlc_wins() {
 #[derive(Debug, Clone)]
 enum Op {
     Create(usize, usize),
-    Edit(usize, usize, usize),
+    Edit(usize, usize, usize, usize),
     Delete(usize, usize),
     Sync(usize, usize),
     Dismiss(usize, usize),
@@ -309,7 +369,7 @@ enum Op {
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         2 => (0..3usize, 0..4usize).prop_map(|(d, e)| Op::Create(d, e)),
-        6 => (0..3usize, 0..4usize, 0..5usize).prop_map(|(d, e, f)| Op::Edit(d, e, f)),
+        6 => (0..3usize, 0..4usize, 0..5usize, 0..6usize).prop_map(|(d, e, f, v)| Op::Edit(d, e, f, v)),
         1 => (0..3usize, 0..4usize).prop_map(|(d, e)| Op::Delete(d, e)),
         4 => (0..3usize, 0..3usize).prop_map(|(f, t)| Op::Sync(f, t)),
         1 => (0..3usize, 0..4usize).prop_map(|(d, e)| Op::Dismiss(d, e)),
@@ -322,10 +382,11 @@ fn op() -> impl Strategy<Value = Op> {
 /// (merge, then observe) before editing, producing sequential and concurrent histories.
 fn histories() -> impl Strategy<Value = Vec<Vault>> {
     (
-        1..=3usize,
-        1..=4usize,
+        prop_oneof![1 => 1..=2usize, 3 => Just(3usize)],
+        // Mostly one entry so devices keep colliding on the same fields.
+        prop_oneof![3 => Just(1usize), 1 => 2..=4usize],
         prop::collection::vec(0..2_000u64, 3),
-        prop::collection::vec(op(), 0..50),
+        prop::collection::vec(op(), 0..60),
     )
         .prop_map(|(n_dev, n_ent, skew, ops)| simulate(n_dev, n_ent, &skew, &ops))
 }
@@ -356,27 +417,31 @@ fn simulate(n_dev: usize, n_ent: usize, skew: &[u64], ops: &[Op]) -> Vec<Vault> 
                         .insert(id, new_entry(id, h, &format!("pw{n}")));
                 }
             }
-            Op::Edit(d, e, f) => {
+            Op::Edit(d, e, f, v) => {
+                // Half the edits draw from a tiny pool, so concurrent edits collide.
+                let val = if v < 3 {
+                    format!("pool{}", v % 2)
+                } else {
+                    format!("u{n}")
+                };
                 let (d, e) = (d % n_dev, e % n_ent);
                 let id = Uuid::from_u128(1000 + e as u128);
                 let dev = &mut devs[d];
                 if let Some(entry) = dev.vault.entries.get_mut(&id) {
                     let h = dev.clock.now(wall(d));
                     match f {
-                        0 => entry.title.edit(format!("title{n}"), h),
-                        1 => entry.urls.edit(vec![format!("https://{n}.example")], h),
-                        2 => entry.username.edit(format!("user{n}"), h),
-                        3 => entry.set_password(format!("pw{n}"), h),
-                        _ => entry.notes.edit(format!("notes{n}"), h),
+                        0 => entry.title.edit(val, h),
+                        1 => entry.urls.edit(vec![val], h),
+                        2 => entry.username.edit(val, h),
+                        3 => entry.set_password(val, h),
+                        _ => entry.notes.edit(val, h),
                     }
                 }
             }
             Op::Delete(d, e) => {
                 let (d, e) = (d % n_dev, e % n_ent);
                 let id = Uuid::from_u128(1000 + e as u128);
-                if devs[d].vault.entries.contains_key(&id) {
-                    delete(&mut devs[d], id, wall(d));
-                }
+                delete(&mut devs[d], id, wall(d));
             }
             Op::Dismiss(d, e) => {
                 let (d, e) = (d % n_dev, e % n_ent);
@@ -435,6 +500,15 @@ fn assert_passwords_kept(src: &Vault, merged: &Vault) -> Result<(), TestCaseErro
             .or_else(|| merged.deleted.get(&e.id));
         prop_assert!(m.is_some(), "entry {} vanished", e.id);
         let m = m.unwrap();
+        // An edit the deleter never saw keeps the entry live.
+        if let Some(t) = merged.tombstones.get(&e.id) {
+            if !t.covers(e) {
+                prop_assert!(
+                    merged.entries.contains_key(&e.id),
+                    "unseen edit hidden by delete"
+                );
+            }
+        }
         let mut wanted = vec![(e.password.value.clone(), e.password.hlc)];
         wanted.extend(
             e.password_history
