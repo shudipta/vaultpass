@@ -498,3 +498,124 @@ fn secrets_redacted_in_debug() {
     let back: vaultpass_core::handle::EntryView = serde_json::from_str(&json).unwrap();
     assert_eq!(back, view);
 }
+
+fn set_notes(n: &str) -> EntryPatch {
+    patch_with(|p| p.notes = Some(n.into()))
+}
+
+fn set_user(u: &str) -> EntryPatch {
+    patch_with(|p| p.username = Some(u.into()))
+}
+
+#[test]
+fn adopt_rotated_keeps_local_unsynced_edits() {
+    let (mut a, mut b, id) = two_devices();
+    a.change_password(PW2, T0 + 10).unwrap();
+    a.update_entry(id, set_notes("from A"), T0 + 11).unwrap();
+    b.update_entry(id, set_user("bob"), T0 + 12).unwrap();
+    let b_new = b.add_entry(new_entry("Offline", "off.com", "o", "o"), T0 + 13);
+    let a_bytes = a.to_bytes().unwrap();
+
+    assert_eq!(
+        b.merge_remote(&a_bytes, T0 + 20).err(),
+        Some(VpError::KeyRotated { remote_key_id: 2 })
+    );
+    b.adopt_rotated(&a_bytes, PW2, T0 + 20).unwrap();
+    assert_eq!(b.key_id(), a.key_id());
+    let e = b.entry(id).unwrap();
+    assert_eq!(e.notes, "from A");
+    assert_eq!(e.username, "bob");
+    assert!(b.entry(b_new).is_ok());
+
+    let b_bytes = b.to_bytes().unwrap();
+    assert_eq!(
+        VaultHandle::unlock(&b_bytes, PW, dev(3)).err(),
+        Some(VpError::WrongPassword)
+    );
+    let c = VaultHandle::unlock(&b_bytes, PW2, dev(3)).unwrap();
+    assert_eq!(c.entry(id).unwrap().username, "bob");
+    // A reads B's file directly (same header now), and they converge.
+    a.merge_remote(&b_bytes, T0 + 30).unwrap();
+    assert_eq!(a.entries(), b.entries());
+}
+
+#[test]
+fn adopt_rotated_with_recovery_works() {
+    let (mut a, mut b, id) = two_devices();
+    let rk = a.change_password(PW2, T0 + 10).unwrap();
+    b.update_entry(id, set_user("bob"), T0 + 12).unwrap();
+    let a_bytes = a.to_bytes().unwrap();
+    b.adopt_rotated_with_recovery(&a_bytes, rk.as_str(), T0 + 20)
+        .unwrap();
+    assert_eq!(b.key_id(), 2);
+    assert_eq!(b.entry(id).unwrap().username, "bob");
+    let c = VaultHandle::unlock(&b.to_bytes().unwrap(), PW2, dev(3)).unwrap();
+    assert_eq!(c.entry(id).unwrap().username, "bob");
+}
+
+#[test]
+fn adopt_rotated_wrong_password_leaves_self_unchanged() {
+    let (mut a, mut b, id) = two_devices();
+    a.change_password(PW2, T0 + 10).unwrap();
+    a.update_entry(id, set_notes("from A"), T0 + 11).unwrap();
+    let a_bytes = a.to_bytes().unwrap();
+    b.update_entry(id, set_user("bob"), T0 + 12).unwrap();
+    let before = b.entries();
+    let before_bytes = b.to_bytes().unwrap();
+
+    assert_eq!(
+        b.adopt_rotated(&a_bytes, PW, T0 + 20).err(),
+        Some(VpError::WrongPassword)
+    );
+    assert!(b
+        .adopt_rotated_with_recovery(&a_bytes, "0000-0000", T0 + 20)
+        .is_err());
+    assert_eq!(b.entries(), before);
+    assert_eq!(b.key_id(), 1);
+    let after_bytes = b.to_bytes().unwrap();
+    assert_eq!(
+        read_header(&after_bytes).unwrap(),
+        read_header(&before_bytes).unwrap()
+    );
+    assert!(VaultHandle::unlock(&after_bytes, PW, dev(3)).is_ok());
+}
+
+#[test]
+fn adopt_rotated_foreign_vault_is_corrupt() {
+    let (mut b, _) = VaultHandle::create(PW, KdfParams::default(), dev(2), T0).unwrap();
+    let other = fresh().to_bytes().unwrap();
+    assert_eq!(
+        b.adopt_rotated(&other, PW, T0).err(),
+        Some(VpError::Corrupt)
+    );
+    assert_eq!(b.key_id(), 1);
+}
+
+#[test]
+fn concurrent_rotations_report_key_rotated() {
+    const PW3: &str = "Zr5%gM8&tJ2#wE7!";
+    let (mut a, mut b, id) = two_devices();
+    a.change_password(PW2, T0 + 10).unwrap();
+    a.update_entry(id, set_notes("from A"), T0 + 11).unwrap();
+    b.change_password(PW3, T0 + 10).unwrap();
+    b.update_entry(id, set_user("bob"), T0 + 12).unwrap();
+    let a_bytes = a.to_bytes().unwrap();
+    let b_bytes = b.to_bytes().unwrap();
+
+    assert_eq!(
+        b.merge_remote(&a_bytes, T0 + 20).err(),
+        Some(VpError::KeyRotated { remote_key_id: 2 })
+    );
+    assert_eq!(
+        a.merge_remote(&b_bytes, T0 + 20).err(),
+        Some(VpError::KeyRotated { remote_key_id: 2 })
+    );
+    b.adopt_rotated(&a_bytes, PW2, T0 + 20).unwrap();
+    let e = b.entry(id).unwrap();
+    assert_eq!(e.notes, "from A");
+    assert_eq!(e.username, "bob");
+    a.merge_remote(&b.to_bytes().unwrap(), T0 + 30).unwrap();
+    assert_eq!(a.entries(), b.entries());
+    // B can still read a file it wrote under its own (now replaced) rotation.
+    b.merge_remote(&b_bytes, T0 + 40).unwrap();
+}

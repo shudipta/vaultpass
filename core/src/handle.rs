@@ -32,9 +32,10 @@ const MIN_MASTER_BITS: f64 = 50.0;
 pub struct VaultHandle {
     header: Header,
     vk: Key32,
-    /// The vault key before the last [`VaultHandle::change_password`] and its key id,
-    /// so files written before the rotation can still be read. In memory only.
-    prev_vk: Option<(u32, Key32)>,
+    /// The header and vault key replaced by the last [`VaultHandle::change_password`]
+    /// or [`VaultHandle::adopt_rotated`], so files written under them can still be
+    /// read. In memory only.
+    prev_vk: Option<(Header, Key32)>,
     vault: Vault,
     clock: HlcClock,
 }
@@ -202,6 +203,25 @@ fn clear_conflicts(e: &mut Entry, name: FieldName) {
     e.conflicts.retain(|c| c.field != name);
 }
 
+/// Read a whole vault file, unwrapping its key with `unwrap`.
+fn read_file(
+    file: &[u8],
+    unwrap: impl FnOnce(&Header) -> Result<Key32>,
+) -> Result<(Header, Key32, Vault)> {
+    let header = format::read_header(file)?;
+    let vk = unwrap(&header)?;
+    let vault = format::decode_body(file, &vk)?;
+    Ok((header, vk, vault))
+}
+
+fn password_unwrap(password: &str) -> impl FnOnce(&Header) -> Result<Key32> + '_ {
+    move |h| format::unwrap_vk_password(h, password)
+}
+
+fn recovery_unwrap(recovery: &str) -> impl FnOnce(&Header) -> Result<Key32> + '_ {
+    move |h| format::unwrap_vk_recovery(h, &RecoveryKey::parse(recovery)?)
+}
+
 impl VaultHandle {
     fn open(header: Header, vk: Key32, vault: Vault, device: Uuid) -> VaultHandle {
         let mut clock = HlcClock::new(device);
@@ -244,18 +264,13 @@ impl VaultHandle {
 
     /// Unlock a vault file with the master password.
     pub fn unlock(file: &[u8], password: &str, device: Uuid) -> Result<VaultHandle> {
-        let header = format::read_header(file)?;
-        let vk = format::unwrap_vk_password(&header, password)?;
-        let vault = format::decode_body(file, &vk)?;
+        let (header, vk, vault) = read_file(file, password_unwrap(password))?;
         Ok(VaultHandle::open(header, vk, vault, device))
     }
 
     /// Unlock a vault file with the recovery key (as the user typed it).
     pub fn unlock_with_recovery(file: &[u8], recovery: &str, device: Uuid) -> Result<VaultHandle> {
-        let header = format::read_header(file)?;
-        let rk = RecoveryKey::parse(recovery)?;
-        let vk = format::unwrap_vk_recovery(&header, &rk)?;
-        let vault = format::decode_body(file, &vk)?;
+        let (header, vk, vault) = read_file(file, recovery_unwrap(recovery))?;
         Ok(VaultHandle::open(header, vk, vault, device))
     }
 
@@ -275,33 +290,76 @@ impl VaultHandle {
         self.encode_verified(&self.vault)
     }
 
-    /// Decrypt another copy of this vault with the current or previous key.
-    /// `Corrupt` if it belongs to another vault or to a key we do not hold;
-    /// `KeyRotated` if it was written under a newer key.
+    /// Decrypt another copy of this vault with the current or previous key, chosen by
+    /// exact header match (a header only changes on create / password change).
+    /// `Corrupt` for another vault, or an older key we no longer hold; `KeyRotated`
+    /// for a header with `key_id >= ours` that is not ours (a newer rotation, or a
+    /// concurrent rotation on another device).
     fn decode_own(&self, file: &[u8]) -> Result<Vault> {
         let h = format::read_header(file)?;
         if h.vault_id != self.header.vault_id {
             return Err(VpError::Corrupt);
         }
-        if h.key_id > self.header.key_id {
-            return Err(VpError::KeyRotated {
-                remote_key_id: h.key_id,
-            });
-        }
-        if h.key_id == self.header.key_id {
+        if h == self.header {
             return format::decode_body(file, &self.vk);
         }
         match &self.prev_vk {
-            Some((id, key)) if *id == h.key_id => format::decode_body(file, key),
+            Some((ph, key)) if h == *ph => format::decode_body(file, key),
+            _ if h.key_id >= self.header.key_id => Err(VpError::KeyRotated {
+                remote_key_id: h.key_id,
+            }),
             _ => Err(VpError::Corrupt),
         }
     }
 
+    /// Adopt a copy of this vault that was rotated elsewhere (after `merge_remote`
+    /// returned `KeyRotated`), unlocking it with the new master password. Local edits
+    /// are merged into it, then this handle switches to its header and key; the
+    /// current key is kept as the previous key. `Corrupt` for another vault or a
+    /// remote with an older key id; `WrongPassword` if the password does not open
+    /// it. On any error the handle is unchanged.
+    pub fn adopt_rotated(&mut self, remote: &[u8], new_password: &str, now_ms: u64) -> Result<()> {
+        self.adopt(remote, password_unwrap(new_password), now_ms)
+    }
+
+    /// Like [`VaultHandle::adopt_rotated`], unlocking the remote with its recovery key.
+    pub fn adopt_rotated_with_recovery(
+        &mut self,
+        remote: &[u8],
+        recovery: &str,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.adopt(remote, recovery_unwrap(recovery), now_ms)
+    }
+
+    fn adopt(
+        &mut self,
+        remote: &[u8],
+        unwrap: impl FnOnce(&Header) -> Result<Key32>,
+        now_ms: u64,
+    ) -> Result<()> {
+        let h = format::read_header(remote)?;
+        if h.vault_id != self.header.vault_id || h.key_id < self.header.key_id {
+            return Err(VpError::Corrupt);
+        }
+        let (header, vk, theirs) = read_file(remote, unwrap)?;
+        // Nothing below can fail: commit.
+        observe_vault(&mut self.clock, &theirs);
+        self.vault = merge(&self.vault, &theirs, now_ms);
+        if header != self.header {
+            let old_header = std::mem::replace(&mut self.header, header);
+            let old_vk = std::mem::replace(&mut self.vk, vk);
+            self.prev_vk = Some((old_header, old_vk));
+        }
+        Ok(())
+    }
+
     /// Merge another device's copy of this vault into ours.
     ///
-    /// `KeyRotated { remote_key_id }` if the remote was written under a newer key
-    /// (the user must unlock it with the new password); a remote under the key we
-    /// replaced in [`VaultHandle::change_password`] is read with that key.
+    /// `KeyRotated { remote_key_id }` if the remote was written under a newer key or a
+    /// concurrent rotation (the user must enter that password and call
+    /// [`VaultHandle::adopt_rotated`]); a remote under the key we replaced is read
+    /// with that key.
     /// `Corrupt` for a different vault or an unreadable file.
     pub fn merge_remote(&mut self, remote: &[u8], now_ms: u64) -> Result<()> {
         let theirs = self.decode_own(remote)?;
@@ -328,10 +386,9 @@ impl VaultHandle {
             &vk,
             &recovery,
         )?;
-        let old_id = self.header.key_id;
+        let old_header = std::mem::replace(&mut self.header, header);
         let old_vk = std::mem::replace(&mut self.vk, vk);
-        self.prev_vk = Some((old_id, old_vk));
-        self.header = header;
+        self.prev_vk = Some((old_header, old_vk));
         Ok(recovery)
     }
 
