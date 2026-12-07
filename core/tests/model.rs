@@ -13,7 +13,7 @@ fn hlc(wall_ms: u64) -> Hlc {
 }
 
 fn field<T>(value: T) -> Field<T> {
-    Field { value, hlc: hlc(1) }
+    Field::new(value, hlc(1))
 }
 
 fn entry(password: &str) -> Entry {
@@ -82,6 +82,7 @@ fn vault_cbor_roundtrip() {
         field: FieldName::Notes,
         value: "x".into(),
         hlc: hlc(3),
+        seq: 1,
     });
     let mut v = Vault::default();
     v.entries.insert(e.id, e);
@@ -120,4 +121,37 @@ fn entry_debug_hides_password() {
     assert!(!f.contains("newer-secret"));
     let h = format!("{:?}", e.password_history);
     assert!(!h.contains("hunter2-secret"));
+}
+
+#[test]
+fn field_edit_bumps_version_vector() {
+    let d = Uuid::from_u128(7);
+    let at = |w| Hlc {
+        wall_ms: w,
+        counter: 0,
+        device: d,
+    };
+    let mut f = Field::new("a".to_string(), at(1));
+    assert_eq!(f.vv, BTreeMap::from([(d, 1)]));
+    f.edit("b".to_string(), at(2));
+    assert_eq!((f.value.as_str(), f.hlc, f.vv[&d]), ("b", at(2), 2));
+    let mut e = entry("p0");
+    e.set_password("p1".into(), at(3));
+    assert_eq!(e.password.vv[&d], 1);
+    assert_eq!(e.password.hlc, at(3));
+}
+
+#[test]
+fn set_password_lists_each_old_password_once() {
+    let mut e = entry("p0");
+    for (i, p) in ["p1", "p0", "p2"].into_iter().enumerate() {
+        e.set_password(p.into(), hlc(10 + i as u64));
+    }
+    let h: Vec<_> = e
+        .password_history
+        .iter()
+        .map(|h| h.password.as_str())
+        .collect();
+    assert_eq!(h, ["p1", "p0"]);
+    assert_eq!(e.password_history[1].replaced_at, hlc(12));
 }

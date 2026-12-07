@@ -12,11 +12,48 @@ use crate::hlc::Hlc;
 
 const MAX_HISTORY: usize = 5;
 
+/// Per-device count of edits a field value has seen.
+pub type VersionVector = BTreeMap<Uuid, u64>;
+
 /// A value with the timestamp of its last write.
+///
+/// `vv` counts the edits (per device) this value has seen; merge uses it to tell
+/// sequential edits (one supersedes the other) from concurrent ones (conflict).
+/// The edit that produced `value` is `(hlc.device, vv[hlc.device])`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Field<T> {
     pub value: T,
     pub hlc: Hlc,
+    #[serde(default)]
+    pub vv: VersionVector,
+}
+
+impl<T> Field<T> {
+    /// A freshly created value: the first edit on `hlc.device`.
+    pub fn new(value: T, hlc: Hlc) -> Self {
+        Self {
+            value,
+            hlc,
+            vv: BTreeMap::from([(hlc.device, 1)]),
+        }
+    }
+
+    /// Record a new edit at `hlc` on top of everything this value has seen.
+    fn stamp(&mut self, hlc: Hlc) {
+        self.hlc = hlc;
+        let n = self.vv.entry(hlc.device).or_insert(0);
+        *n = n.saturating_add(1);
+    }
+}
+
+impl<T: Zeroize> Field<T> {
+    /// Replace the value (wiping the old one) as a new edit at `hlc`.
+    /// `hlc` must come from a clock that has observed this field (see [`crate::hlc::HlcClock::observe`]).
+    pub fn edit(&mut self, value: T, hlc: Hlc) {
+        self.value.zeroize();
+        self.value = value;
+        self.stamp(hlc);
+    }
 }
 
 // Redacted: the value may be a password.
@@ -25,6 +62,7 @@ impl<T> fmt::Debug for Field<T> {
         f.debug_struct("Field")
             .field("value", &"<redacted>")
             .field("hlc", &self.hlc)
+            .field("vv", &self.vv)
             .finish()
     }
 }
@@ -60,11 +98,14 @@ impl fmt::Debug for HistoryItem {
 
 /// A losing value from a merge, kept for the user to resolve.
 /// For `Urls`, `value` holds the URLs joined with `\n`.
+/// `(hlc.device, seq)` identifies the losing edit (see [`Field::vv`]).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Conflict {
     pub field: FieldName,
     pub value: String,
     pub hlc: Hlc,
+    #[serde(default)]
+    pub seq: u64,
 }
 
 impl Drop for Conflict {
@@ -128,15 +169,32 @@ impl Entry {
     /// Replace the password, moving the old one into history (last 5 kept).
     pub fn set_password(&mut self, new: String, hlc: Hlc) {
         let old = std::mem::replace(&mut self.password.value, new);
-        self.password.hlc = hlc;
+        self.password.stamp(hlc);
         self.password_history.push(HistoryItem {
             password: old,
             replaced_at: hlc,
         });
-        if self.password_history.len() > MAX_HISTORY {
-            let excess = self.password_history.len() - MAX_HISTORY;
-            self.password_history.drain(..excess);
-        }
+        normalize_history(&mut self.password_history);
+    }
+}
+
+/// Canonical history: one item per password (latest `replaced_at`), sorted by
+/// `(replaced_at, password)`, newest [`MAX_HISTORY`] kept.
+pub(crate) fn normalize_history(h: &mut Vec<HistoryItem>) {
+    h.sort_by(|x, y| {
+        x.password
+            .cmp(&y.password)
+            .then(y.replaced_at.cmp(&x.replaced_at))
+    });
+    h.dedup_by(|later, kept| later.password == kept.password);
+    h.sort_by(|x, y| {
+        x.replaced_at
+            .cmp(&y.replaced_at)
+            .then_with(|| x.password.cmp(&y.password))
+    });
+    if h.len() > MAX_HISTORY {
+        let excess = h.len() - MAX_HISTORY;
+        h.drain(..excess);
     }
 }
 
@@ -149,7 +207,13 @@ pub struct SiteRule {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Vault {
+    /// Live entries.
     pub entries: BTreeMap<Uuid, Entry>,
     pub site_rules: BTreeMap<String, SiteRule>,
     pub tombstones: BTreeMap<Uuid, Hlc>,
+    /// Entries a merge found deleted (`max_hlc() <= tombstone`). Kept, hidden, until the
+    /// tombstone is pruned so a later edit that resurrects the entry merges with all
+    /// known edits regardless of sync order. Not shown to the user.
+    #[serde(default)]
+    pub deleted: BTreeMap<Uuid, Entry>,
 }
