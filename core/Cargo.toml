@@ -1,0 +1,23 @@
+[package]
+name = "vaultpass-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[features]
+test-vectors = []
+
+[dependencies]
+argon2 = "0.6.0"
+chacha20poly1305 = "0.11.0"
+hkdf = "0.13.0"
+sha2 = "0.11"
+zeroize = "1"
+getrandom = "0.4"
+unicode-normalization = "0.1"
+thiserror = "2"
+data-encoding = "2"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+vaultpass-core = { path = ".", features = ["test-vectors"] }
