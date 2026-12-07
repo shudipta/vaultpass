@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod crypto;
+pub mod domain;
 pub mod error;
 pub mod format;
 pub mod generator;
