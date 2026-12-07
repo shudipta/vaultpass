@@ -6,6 +6,8 @@
 
 use crate::{Result, VpError};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::OnceLock;
 use zeroize::Zeroizing;
 
 const LOWER: &str = "abcdefghijklmnopqrstuvwxyz";
@@ -233,18 +235,75 @@ pub fn passphrase_entropy_bits(rule: &PassphraseRule) -> f64 {
 
 const WORDLIST_LEN: usize = 7776;
 
+const COMMON_RAW: &str = include_str!("wordlist/common_passwords.txt");
+
+/// Dictionary: word -> cost in bits (log2 of the smallest list containing it)
+/// plus the longest word length. Built once.
+fn dictionary() -> &'static (HashMap<&'static str, f64>, usize) {
+    static DICT: OnceLock<(HashMap<&'static str, f64>, usize)> = OnceLock::new();
+    DICT.get_or_init(|| {
+        let common: Vec<&str> = COMMON_RAW
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        let mut map: HashMap<&'static str, f64> = HashMap::new();
+        let eff_cost = (WORDLIST_LEN as f64).log2();
+        let common_cost = (common.len().max(2) as f64).log2();
+        for w in wordlist() {
+            map.insert(w, eff_cost);
+        }
+        for w in common {
+            let e = map.entry(w).or_insert(common_cost);
+            *e = e.min(common_cost);
+        }
+        let max = map.keys().map(|k| k.chars().count()).max().unwrap_or(0);
+        (map, max)
+    })
+}
+
+/// Lowercased copy with leet substitutions undone (`one_as` is the letter used
+/// for `1`: `i` or `l`).
+fn leet_normalize(chars: &[char], one_as: char) -> Zeroizing<Vec<char>> {
+    Zeroizing::new(
+        chars
+            .iter()
+            .map(|&c| match c {
+                '0' => 'o',
+                '1' => one_as,
+                '3' => 'e',
+                '4' => 'a',
+                '5' => 's',
+                '7' => 't',
+                '@' => 'a',
+                '$' => 's',
+                _ => c.to_lowercase().next().unwrap_or(c),
+            })
+            .collect(),
+    )
+}
+
 /// Estimate entropy of an arbitrary password.
 ///
 /// Pool size: 26 per letter case present, 10 for digits, 33 for any other
-/// printable ASCII symbol, +100 if any non-ASCII char is present. Base bits =
-/// chars x log2(pool). Penalties (each charged at `log2(pool)` per redundant
-/// char): a run of n identical chars (n >= 3) loses `(n-1)` chars' worth; a
+/// printable ASCII symbol, +100 if any non-ASCII char is present. An unmatched
+/// character costs `log2(pool)` bits.
+///
+/// Dictionary awareness: a lowercased copy (and copies with leet digits and
+/// symbols undone, `1` tried as both `i` and `l`) is searched for substrings
+/// of >= 3 chars that appear in the embedded EFF wordlist or the bundled
+/// common-passwords list (top 1000, Xato/SecLists, MIT). A matched span costs
+/// `log2(list size)` bits, +1 if it contained any uppercase, +1 if a leet
+/// substitution was needed. A 4-digit run 1900-2099 costs `log2(200)`. The
+/// cheapest segmentation is chosen by dynamic programming.
+///
+/// Penalties, applied only to characters not covered by a dictionary span: a
+/// run of n identical chars (n >= 3) loses `(n-1)` chars' worth of bits; a
 /// +1/-1 sequence of n alphanumerics (n >= 3, e.g. `abc`, `321`) loses
-/// `(n-1)` chars' worth minus 1 bit each (sequences still carry ~1 bit/step).
-/// Result floors at 0.
+/// `(n-1) * (log2(pool) - 1)`. Result floors at 0.
 pub fn estimate_entropy_bits(password: &str) -> f64 {
-    let chars: Vec<char> = password.chars().collect();
-    if chars.is_empty() {
+    let chars: Zeroizing<Vec<char>> = Zeroizing::new(password.chars().collect());
+    let n = chars.len();
+    if n == 0 {
         return 0.0;
     }
     let mut pool = 0u32;
@@ -267,13 +326,81 @@ pub fn estimate_entropy_bits(password: &str) -> f64 {
         pool += 100;
     }
     let per_char = (pool.max(2) as f64).log2();
-    let mut bits = chars.len() as f64 * per_char;
 
-    // Runs of identical characters.
+    let (dict, max_len) = dictionary();
+    let variants = [leet_normalize(&chars, 'i'), leet_normalize(&chars, 'l')];
+    // Plain lowercase (no leet) so digit-bearing entries like "123456" match.
+    let plain: Zeroizing<Vec<char>> = Zeroizing::new(
+        chars
+            .iter()
+            .map(|c| c.to_lowercase().next().unwrap_or(*c))
+            .collect(),
+    );
+    let mut buf: Zeroizing<String> = Zeroizing::new(String::new());
+    let mut lookup = |src: &[char]| -> Option<f64> {
+        buf.clear();
+        buf.extend(src.iter());
+        dict.get(buf.as_str()).copied()
+    };
+
+    // best[i]: cheapest cost of the first i chars; from[i]: (start, is_span).
+    let mut best = vec![f64::INFINITY; n + 1];
+    let mut from = vec![(0usize, false); n + 1];
+    best[0] = 0.0;
+    for i in 0..n {
+        let base = best[i];
+        if base + per_char < best[i + 1] {
+            best[i + 1] = base + per_char;
+            from[i + 1] = (i, false);
+        }
+        if i + 4 <= n && chars[i..i + 4].iter().all(|c| c.is_ascii_digit()) {
+            let year: u32 = chars[i..i + 4]
+                .iter()
+                .fold(0, |a, c| a * 10 + c.to_digit(10).unwrap_or(0));
+            if (1900..=2099).contains(&year) && base + 200f64.log2() < best[i + 4] {
+                best[i + 4] = base + 200f64.log2();
+                from[i + 4] = (i, true);
+            }
+        }
+        for len in 3..=(*max_len).min(n - i) {
+            let end = i + len;
+            let j = end;
+            let mut cost: Option<f64> = lookup(&plain[i..end]);
+            if cost.is_none() {
+                for v in &variants {
+                    if let Some(c) = lookup(&v[i..end]) {
+                        cost = Some(cost.map_or(c + 1.0, |p: f64| p.min(c + 1.0)));
+                    }
+                }
+            }
+            if let Some(c) = cost {
+                let cap = chars[i..end].iter().any(|c| c.is_uppercase());
+                let total = base + c + if cap { 1.0 } else { 0.0 };
+                if total < best[j] {
+                    best[j] = total;
+                    from[j] = (i, true);
+                }
+            }
+        }
+    }
+    let mut bits = best[n];
+
+    // Mark covered chars, then apply run/sequence penalties to the rest.
+    let mut covered = vec![false; n];
+    let mut k = n;
+    while k > 0 {
+        let (start, span) = from[k];
+        if span {
+            covered[start..k].iter_mut().for_each(|c| *c = true);
+        }
+        k = start;
+    }
+    let free = |i: usize| !covered[i];
+
     let mut i = 0;
-    while i < chars.len() {
+    while i < n {
         let mut j = i + 1;
-        while j < chars.len() && chars[j] == chars[i] {
+        while j < n && chars[j] == chars[i] && free(j) && free(i) {
             j += 1;
         }
         if j - i >= 3 {
@@ -281,26 +408,29 @@ pub fn estimate_entropy_bits(password: &str) -> f64 {
         }
         i = j;
     }
-    // Ascending/descending sequences of alphanumerics.
-    let seq_step = |a: char, b: char| -> Option<i32> {
-        if !(a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric()) {
+    let seq_step = |a: usize, b: usize| -> Option<i32> {
+        if !(free(a)
+            && free(b)
+            && chars[a].is_ascii_alphanumeric()
+            && chars[b].is_ascii_alphanumeric())
+        {
             return None;
         }
-        match b as i32 - a as i32 {
+        match chars[b] as i32 - chars[a] as i32 {
             d @ (1 | -1) => Some(d),
             _ => None,
         }
     };
     let mut i = 0;
-    while i + 1 < chars.len() {
-        if let Some(d) = seq_step(chars[i], chars[i + 1]) {
+    while i + 1 < n {
+        if let Some(d) = seq_step(i, i + 1) {
             let mut j = i + 1;
-            while j + 1 < chars.len() && seq_step(chars[j], chars[j + 1]) == Some(d) {
+            while j + 1 < n && seq_step(j, j + 1) == Some(d) {
                 j += 1;
             }
-            let n = j - i + 1;
-            if n >= 3 {
-                bits -= (n - 1) as f64 * (per_char - 1.0).max(0.0);
+            let len = j - i + 1;
+            if len >= 3 {
+                bits -= (len - 1) as f64 * (per_char - 1.0).max(0.0);
             }
             i = j;
         } else {

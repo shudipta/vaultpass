@@ -245,3 +245,44 @@ fn chars_roughly_uniform() {
     // df=25, p=0.001 critical value ~ 52.62
     assert!(chi < 52.62, "chi-square {chi}");
 }
+
+#[test]
+fn guessable_patterns_are_weak() {
+    for pw in [
+        "password123",
+        "password1234",
+        "Password123!",
+        "Password1!",
+        "Summer2024!",
+        "iloveyou2",
+        "Qwerty123!",
+        "P@ssw0rd!",
+    ] {
+        let b = estimate_entropy_bits(pw);
+        assert!(b < 50.0, "{pw} -> {b}");
+        assert_eq!(strength(b), Strength::Weak);
+    }
+}
+
+#[test]
+fn random_mixed_password_passes_gate() {
+    assert!(estimate_entropy_bits("x7#Kq9!vR2mZ") >= 50.0);
+}
+
+#[test]
+fn default_passphrase_is_strong() {
+    for _ in 0..500 {
+        let p = generate_passphrase(&PassphraseRule::default()).unwrap();
+        let b = estimate_entropy_bits(&p);
+        assert_eq!(strength(b), Strength::Strong, "{} -> {b}", &*p);
+    }
+}
+
+#[test]
+fn default_generated_passwords_are_strong() {
+    for _ in 0..1000 {
+        let p = generate(&GenRule::default()).unwrap();
+        let b = estimate_entropy_bits(&p);
+        assert_eq!(strength(b), Strength::Strong, "{} -> {b}", &*p);
+    }
+}
