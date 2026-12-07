@@ -17,6 +17,9 @@ const RECOVERY_INFO: &[u8] = b"vaultpass/v1/recovery";
 
 const MIN_M_KIB: u32 = 65536;
 const MIN_T: u32 = 3;
+const MAX_M_KIB: u32 = 1_048_576;
+const MAX_T: u32 = 64;
+const MAX_P: u32 = 16;
 
 fn fill_random(buf: &mut [u8]) -> Result<()> {
     getrandom::fill(buf).map_err(|_| VpError::Rng)
@@ -62,8 +65,12 @@ impl Default for KdfParams {
 }
 
 impl KdfParams {
-    /// Rejects parameters below the security floor.
+    /// Rejects parameters below the security floor (`WeakKdfParams`) or above
+    /// the sanity ceiling (`Corrupt`; headers come from untrusted files).
     pub fn validate(&self) -> Result<()> {
+        if self.m_kib > MAX_M_KIB || self.t > MAX_T || self.p > MAX_P {
+            return Err(VpError::Corrupt);
+        }
         if self.m_kib < MIN_M_KIB || self.t < MIN_T || self.p < 1 {
             return Err(VpError::WeakKdfParams);
         }

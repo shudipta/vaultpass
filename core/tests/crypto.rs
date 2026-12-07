@@ -110,3 +110,34 @@ fn key_debug_redacted() {
     assert!(!dbg.contains(&hex));
     assert!(!dbg.contains(&format!("{:?}", k.as_bytes())));
 }
+
+#[test]
+fn kdf_ceiling_enforced() {
+    let ok = KdfParams::default();
+    let over = [
+        KdfParams {
+            m_kib: 1_048_577,
+            ..ok
+        },
+        KdfParams { t: 65, ..ok },
+        KdfParams { p: 17, ..ok },
+        KdfParams {
+            m_kib: u32::MAX,
+            t: u32::MAX,
+            p: u32::MAX,
+        },
+    ];
+    for p in over {
+        assert_eq!(p.validate().unwrap_err(), VpError::Corrupt);
+        assert_eq!(
+            derive_kek("pw", &[0; 16], &p).unwrap_err(),
+            VpError::Corrupt
+        );
+    }
+    let max = KdfParams {
+        m_kib: 1_048_576,
+        t: 64,
+        p: 16,
+    };
+    assert!(max.validate().is_ok());
+}
