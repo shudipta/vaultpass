@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod crypto;
+pub mod csv_io;
 pub mod domain;
 pub mod error;
 pub mod format;

@@ -1,0 +1,4 @@
+﻿name,url,username,password,note
+Example,https://www.example.com/login,alice,pw1,hello
+GitHub,https://github.com/session,bob,pw2,
+,https://accounts.google.com/,carol,pw3,

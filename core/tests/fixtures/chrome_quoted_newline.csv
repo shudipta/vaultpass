@@ -1,0 +1,3 @@
+name,url,username,password,note
+Multi,https://multi.example.com/,frank,pw6,"line1
+line2, with comma ""quoted"""
