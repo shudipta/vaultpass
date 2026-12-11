@@ -91,7 +91,7 @@ fn key_rotated_carries_remote_key_id() {
     let new_rec = b
         .change_password("another long passphrase here", 5.0)
         .unwrap();
-    assert!(new_rec.len() > 20);
+    assert!(new_rec.as_string().unwrap().len() > 20);
     let rotated = b.to_bytes().unwrap().to_vec();
     let err = a.merge_remote(&rotated, 6.0).err().unwrap();
     assert_eq!(name_of(&err), "KeyRotated");
@@ -123,7 +123,7 @@ fn vectors_v1_decode() {
 fn generate_default_len_20() {
     let rule = default_rule().unwrap();
     assert_eq!(get(&rule, "length").as_f64(), Some(20.0));
-    let pw = generate(rule).unwrap();
+    let pw = generate(rule).unwrap().as_string().unwrap();
     assert_eq!(pw.chars().count(), 20);
     let s = strength(&pw).unwrap();
     assert!(get(&s, "bits").as_f64().unwrap() > 80.0);
@@ -131,6 +131,8 @@ fn generate_default_len_20() {
     let p = generate_passphrase(js(
         serde_json::json!({"words":4,"separator":" ","capitalize":true,"addDigit":false}),
     ))
+    .unwrap()
+    .as_string()
     .unwrap();
     assert_eq!(p.split(' ').count(), 4);
     let _ = (Object::new(), Uint8Array::new_with_length(0));
@@ -164,5 +166,5 @@ fn rules_csv_and_report_shape() {
         assert!(get(&s, "row").as_f64().is_some());
         assert!(get(&s, "reason").as_string().is_some());
     }
-    assert!(v.export_csv().contains("a.com"));
+    assert!(v.export_csv().as_string().unwrap().contains("a.com"));
 }

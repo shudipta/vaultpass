@@ -14,7 +14,10 @@
 //! - `matches(url)` returns `[]` for `android:` page URLs: the extension must never
 //!   ask for Android-app credentials.
 //!
-//! JS strings cannot be wiped; Rust-side copies of secrets are zeroized by core.
+//! Secrets returned to JS (passwords, notes, recovery keys, exports) are copied
+//! straight from core's zeroizing values into JS strings; no plain Rust `String`
+//! copy is made in this crate. The JS-side strings themselves are outside Rust's
+//! control and cannot be wiped.
 
 use js_sys::{Error, Object, Reflect, Uint8Array};
 use serde::{Deserialize, Serialize};
@@ -81,28 +84,30 @@ fn to_js<T: Serialize>(v: &T) -> JsResult<JsValue> {
         .map_err(|e| js_error("Internal", &e.to_string()))
 }
 
+/// Borrowed view serialized straight from an `EntryView`: no owned copy of the
+/// password or notes is made here (the `EntryView` wipes itself on drop).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct EntryOut {
+struct EntryOut<'a> {
     id: String,
-    title: String,
-    urls: Vec<String>,
-    username: String,
-    password: String,
-    notes: String,
+    title: &'a str,
+    urls: &'a [String],
+    username: &'a str,
+    password: &'a str,
+    notes: &'a str,
     has_conflicts: bool,
     password_history_len: u8,
 }
 
-impl From<&EntryView> for EntryOut {
-    fn from(v: &EntryView) -> Self {
+impl<'a> From<&'a EntryView> for EntryOut<'a> {
+    fn from(v: &'a EntryView) -> Self {
         EntryOut {
             id: v.id.to_string(),
-            title: v.title.clone(),
-            urls: v.urls.clone(),
-            username: v.username.clone(),
-            password: v.password.clone(),
-            notes: v.notes.clone(),
+            title: &v.title,
+            urls: &v.urls,
+            username: &v.username,
+            password: &v.password,
+            notes: &v.notes,
             has_conflicts: v.has_conflicts,
             password_history_len: v.password_history_len,
         }
@@ -261,9 +266,9 @@ impl WasmVault {
 
     /// Returns the new recovery key.
     #[wasm_bindgen(js_name = changePassword)]
-    pub fn change_password(&mut self, new_password: &str, now_ms: f64) -> JsResult<String> {
+    pub fn change_password(&mut self, new_password: &str, now_ms: f64) -> JsResult<JsValue> {
         let r = core(self.inner.change_password(new_password, millis(now_ms)?))?;
-        Ok(r.as_str().to_string())
+        Ok(JsValue::from_str(r.as_str()))
     }
 
     #[wasm_bindgen(js_name = reencryptOld)]
@@ -303,7 +308,8 @@ impl WasmVault {
     }
 
     pub fn entries(&self) -> JsResult<JsValue> {
-        let v: Vec<EntryOut> = self.inner.entries().iter().map(EntryOut::from).collect();
+        let views = self.inner.entries();
+        let v: Vec<EntryOut> = views.iter().map(EntryOut::from).collect();
         to_js(&v)
     }
 
@@ -323,11 +329,12 @@ impl WasmVault {
             .trim_start()
             .get(..8)
             .is_some_and(|p| p.eq_ignore_ascii_case("android:"));
-        let v: Vec<EntryOut> = if scheme_android {
+        let views = if scheme_android {
             Vec::new()
         } else {
-            self.inner.matches(url).iter().map(EntryOut::from).collect()
+            self.inner.matches(url)
         };
+        let v: Vec<EntryOut> = views.iter().map(EntryOut::from).collect();
         to_js(&v)
     }
 
@@ -360,8 +367,9 @@ impl WasmVault {
     }
 
     #[wasm_bindgen(js_name = exportCsv)]
-    pub fn export_csv(&self) -> String {
-        self.inner.export_csv().to_string()
+    pub fn export_csv(&self) -> JsValue {
+        let z = self.inner.export_csv();
+        JsValue::from_str(&z)
     }
 }
 
@@ -384,15 +392,17 @@ pub fn default_passphrase_rule() -> JsResult<JsValue> {
 }
 
 #[wasm_bindgen]
-pub fn generate(rule: JsValue) -> JsResult<String> {
+pub fn generate(rule: JsValue) -> JsResult<JsValue> {
     let r: RuleJs = from_js(rule)?;
-    Ok(core(generator::generate(&r.into()))?.to_string())
+    let z = core(generator::generate(&r.into()))?;
+    Ok(JsValue::from_str(&z))
 }
 
 #[wasm_bindgen(js_name = generatePassphrase)]
-pub fn generate_passphrase(rule: JsValue) -> JsResult<String> {
+pub fn generate_passphrase(rule: JsValue) -> JsResult<JsValue> {
     let r: PassphraseRuleJs = from_js(rule)?;
-    Ok(core(generator::generate_passphrase(&r.into()))?.to_string())
+    let z = core(generator::generate_passphrase(&r.into()))?;
+    Ok(JsValue::from_str(&z))
 }
 
 /// `{ bits: number, level: "weak" | "ok" | "strong" }`.
