@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core"]
+members = ["core", "core-wasm"]
 
 [profile.dev.package.argon2]
 opt-level = 3

@@ -1,0 +1,168 @@
+//! Run with `wasm-pack test --node core-wasm`.
+#![cfg(target_arch = "wasm32")]
+
+use js_sys::{Array, Object, Reflect, Uint8Array};
+use serde_json::Value;
+use vaultpass_core_wasm::*;
+use wasm_bindgen::convert::TryFromJsValue;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen_test::*;
+
+const DEVICE: &str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+const PASSWORD: &str = "correct horse battery staple";
+
+fn get(o: &JsValue, k: &str) -> JsValue {
+    Reflect::get(o, &JsValue::from_str(k)).unwrap()
+}
+
+fn js(v: Value) -> JsValue {
+    // JSON round trip keeps the tests independent of serde-wasm-bindgen.
+    js_sys::JSON::parse(&v.to_string()).unwrap()
+}
+
+fn name_of(e: &JsValue) -> String {
+    get(e, "name").as_string().unwrap()
+}
+
+fn created() -> (WasmVault, String) {
+    let r = WasmVault::create(PASSWORD, DEVICE, 1000.0).unwrap();
+    let vault = WasmVault::try_from_js_value(get(&r, "vault")).ok().unwrap();
+    (vault, get(&r, "recoveryKey").as_string().unwrap())
+}
+
+#[wasm_bindgen_test]
+fn create_unlock_js() {
+    let (mut v, recovery) = created();
+    assert_eq!(recovery.split('-').count(), 13);
+    let id = v
+        .add_entry(
+            js(
+                serde_json::json!({"title":"Site","urls":["https://example.com"],
+                "username":"me","password":"pw1","notes":""}),
+            ),
+            2000.0,
+        )
+        .unwrap();
+    let bytes = v.to_bytes().unwrap();
+    assert_eq!(bytes.length() > 0, true);
+    let u = WasmVault::unlock(&bytes.to_vec(), PASSWORD, DEVICE).unwrap();
+    let e = u.entry(&id).unwrap();
+    assert_eq!(get(&e, "title").as_string().unwrap(), "Site");
+    assert_eq!(get(&e, "password").as_string().unwrap(), "pw1");
+    assert_eq!(get(&e, "hasConflicts").as_bool(), Some(false));
+    let all: Array = u.entries().unwrap().unchecked_into();
+    assert_eq!(all.length(), 1);
+    let m: Array = u
+        .matches("https://www.example.com/login")
+        .unwrap()
+        .unchecked_into();
+    assert_eq!(m.length(), 1);
+    // Android apps are never offered to the extension.
+    let m: Array = u.matches("android://pkg.name").unwrap().unchecked_into();
+    assert_eq!(m.length(), 0);
+    let r = WasmVault::unlock_with_recovery(&bytes.to_vec(), &recovery, DEVICE).unwrap();
+    assert_eq!(r.key_id(), 1);
+}
+
+#[wasm_bindgen_test]
+fn error_name_is_wrong_password() {
+    let (v, _) = created();
+    let bytes = v.to_bytes().unwrap().to_vec();
+    let err = WasmVault::unlock(&bytes, "wrong wrong wrong wrong", DEVICE)
+        .err()
+        .unwrap();
+    assert_eq!(name_of(&err), "WrongPassword");
+    let err = WasmVault::create("short", DEVICE, 0.0).err().unwrap();
+    assert_eq!(name_of(&err), "WeakPassword");
+    let err = v
+        .entry("dddddddd-dddd-4ddd-8ddd-dddddddddddd")
+        .err()
+        .unwrap();
+    assert_eq!(name_of(&err), "NotFound");
+    let err = v.entry("not-a-uuid").err().unwrap();
+    assert_eq!(name_of(&err), "InvalidArgument");
+}
+
+#[wasm_bindgen_test]
+fn key_rotated_carries_remote_key_id() {
+    let (mut a, _) = created();
+    let bytes = a.to_bytes().unwrap().to_vec();
+    let mut b = WasmVault::unlock(&bytes, PASSWORD, DEVICE).unwrap();
+    let new_rec = b
+        .change_password("another long passphrase here", 5.0)
+        .unwrap();
+    assert!(new_rec.len() > 20);
+    let rotated = b.to_bytes().unwrap().to_vec();
+    let err = a.merge_remote(&rotated, 6.0).err().unwrap();
+    assert_eq!(name_of(&err), "KeyRotated");
+    assert_eq!(get(&err, "remoteKeyId").as_f64(), Some(2.0));
+    a.adopt_rotated(&rotated, "another long passphrase here", 7.0)
+        .unwrap();
+    assert_eq!(a.key_id(), 2);
+}
+
+#[wasm_bindgen_test]
+fn vectors_v1_decode() {
+    let v: Value = serde_json::from_str(include_str!("../../core/tests/vectors/v1.json")).unwrap();
+    let hex = v["file_hex"].as_str().unwrap();
+    let file: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    let h = WasmVault::unlock(&file, v["password"].as_str().unwrap(), DEVICE).unwrap();
+    let expected: Value = serde_json::from_str(v["vault_json"].as_str().unwrap()).unwrap();
+    let n = expected["entries"].as_object().map_or(0, |m| m.len());
+    let all: Array = h.entries().unwrap().unchecked_into();
+    assert_eq!(all.length() as usize, n);
+    let h2 = WasmVault::unlock_with_recovery(&file, v["recovery_key"].as_str().unwrap(), DEVICE)
+        .unwrap();
+    assert_eq!(h2.key_id(), 1);
+}
+
+#[wasm_bindgen_test]
+fn generate_default_len_20() {
+    let rule = default_rule().unwrap();
+    assert_eq!(get(&rule, "length").as_f64(), Some(20.0));
+    let pw = generate(rule).unwrap();
+    assert_eq!(pw.chars().count(), 20);
+    let s = strength(&pw).unwrap();
+    assert!(get(&s, "bits").as_f64().unwrap() > 80.0);
+    assert_eq!(get(&s, "level").as_string().unwrap(), "strong");
+    let p = generate_passphrase(js(
+        serde_json::json!({"words":4,"separator":" ","capitalize":true,"addDigit":false}),
+    ))
+    .unwrap();
+    assert_eq!(p.split(' ').count(), 4);
+    let _ = (Object::new(), Uint8Array::new_with_length(0));
+}
+
+#[wasm_bindgen_test]
+fn rules_csv_and_report_shape() {
+    let (mut v, _) = created();
+    v.set_site_rule(
+        "https://shop.example.com",
+        js(
+            serde_json::json!({"length":12,"upper":true,"lower":true,"digits":false,
+            "symbols":false,"symbolSet":"","excludeLookalikes":true}),
+        ),
+        10.0,
+    )
+    .unwrap();
+    let r = v.site_rule("example.com").unwrap();
+    assert_eq!(get(&r, "length").as_f64(), Some(12.0));
+    let bad = v
+        .set_site_rule("example.com", js(serde_json::json!({"length":3,"upper":true,"lower":true,"digits":true,"symbols":false,"symbolSet":"","excludeLookalikes":false})), 11.0)
+        .err()
+        .unwrap();
+    assert_eq!(name_of(&bad), "InvalidRule");
+    let csv = "name,url,username,password,note\nA,https://a.com,u,p,\n,,,,\n";
+    let rep = v.import_csv(csv, 20.0).unwrap();
+    assert_eq!(get(&rep, "imported").as_f64(), Some(1.0));
+    let skipped: Array = get(&rep, "skipped").unchecked_into();
+    for i in 0..skipped.length() {
+        let s = skipped.get(i);
+        assert!(get(&s, "row").as_f64().is_some());
+        assert!(get(&s, "reason").as_string().is_some());
+    }
+    assert!(v.export_csv().contains("a.com"));
+}
