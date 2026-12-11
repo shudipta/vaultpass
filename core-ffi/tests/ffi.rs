@@ -148,20 +148,58 @@ fn ffi_vectors_v1_decode() {
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
         .collect();
-    let h = FfiVault::unlock(
+    let expected: Value = serde_json::from_str(v["vault_json"].as_str().unwrap()).unwrap();
+    let entries = expected["entries"].as_object().unwrap();
+    assert!(!entries.is_empty());
+    let text = |f: &Value| f["value"].as_str().unwrap().to_owned();
+
+    let by_password = FfiVault::unlock(
         file.clone(),
         v["password"].as_str().unwrap().into(),
         DEVICE.into(),
     )
     .unwrap();
-    let expected: Value = serde_json::from_str(v["vault_json"].as_str().unwrap()).unwrap();
-    let n = expected["entries"].as_object().map_or(0, |m| m.len());
-    assert_eq!(h.entries().unwrap().len(), n);
-    let h2 = FfiVault::unlock_with_recovery(
+    let by_recovery = FfiVault::unlock_with_recovery(
         file,
         v["recovery_key"].as_str().unwrap().into(),
         DEVICE.into(),
     )
     .unwrap();
-    assert_eq!(h2.key_id().unwrap(), 1);
+    for h in [&by_password, &by_recovery] {
+        // The vector's header carries vault id aaaaaaaa-... (16 x 0xaa) and key id 1.
+        assert_eq!(
+            h.vault_id().unwrap(),
+            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        );
+        assert_eq!(h.key_id().unwrap(), 1);
+        let all = h.entries().unwrap();
+        assert_eq!(all.len(), entries.len());
+        for (id, e) in entries {
+            let got = h.entry(id.clone()).unwrap();
+            assert_eq!(got.id, *id);
+            assert_eq!(got.title, text(&e["title"]));
+            let urls: Vec<String> = e["urls"]["value"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|u| u.as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(got.urls, urls);
+            assert_eq!(got.username, text(&e["username"]));
+            assert_eq!(got.password, text(&e["password"]));
+            assert_eq!(got.notes, text(&e["notes"]));
+            let conflicts = e["conflicts"].as_array().unwrap();
+            assert!(!conflicts.is_empty());
+            assert_eq!(got.has_conflicts, !conflicts.is_empty());
+            assert_eq!(
+                usize::from(got.password_history_len),
+                e["password_history"].as_array().unwrap().len()
+            );
+        }
+        let rule = &expected["site_rules"]["example.com"]["rule"];
+        assert_eq!(
+            u64::from(h.site_rule("example.com".into()).unwrap().length),
+            rule["length"].as_u64().unwrap()
+        );
+    }
 }
