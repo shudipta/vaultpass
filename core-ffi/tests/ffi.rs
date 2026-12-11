@@ -1,0 +1,167 @@
+//! Tests call the FFI layer directly (the same functions Kotlin calls through UniFFI).
+
+use core_ffi::*;
+use serde_json::Value;
+
+const DEVICE: &str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+const PASSWORD: &str = "correct horse battery staple";
+
+fn new_entry(title: &str, url: &str, pw: &str) -> NewEntry {
+    NewEntry {
+        title: title.into(),
+        urls: vec![url.into()],
+        username: "me".into(),
+        password: pw.into(),
+        notes: String::new(),
+    }
+}
+
+#[test]
+fn ffi_create_unlock() {
+    let c = create_vault(PASSWORD.into(), DEVICE.into(), 1000).unwrap();
+    assert_eq!(c.recovery_key.split('-').count(), 13);
+    let v = c.vault;
+    let id = v
+        .add_entry(new_entry("Site", "https://example.com", "pw1"), 2000)
+        .unwrap();
+    v.add_entry(new_entry("App", "android://com.example.app", "pw2"), 2001)
+        .unwrap();
+    let bytes = v.to_bytes().unwrap();
+    let u = FfiVault::unlock(bytes.clone(), PASSWORD.into(), DEVICE.into()).unwrap();
+    let e = u.entry(id.clone()).unwrap();
+    assert_eq!(e.title, "Site");
+    assert_eq!(e.password, "pw1");
+    assert!(!e.has_conflicts);
+    assert_eq!(u.entries().unwrap().len(), 2);
+    assert_eq!(
+        u.matches("https://www.example.com/login".into())
+            .unwrap()
+            .len(),
+        1
+    );
+    // Android app credentials are matched, not blocked.
+    let m = u.matches("android://com.example.app".into()).unwrap();
+    assert_eq!(m.len(), 1);
+    assert_eq!(m[0].title, "App");
+    let r = FfiVault::unlock_with_recovery(bytes, c.recovery_key, DEVICE.into()).unwrap();
+    assert_eq!(r.key_id().unwrap(), 1);
+    u.update_entry(
+        id.clone(),
+        EntryPatch {
+            password: Some("pw3".into()),
+            ..Default::default()
+        },
+        3000,
+    )
+    .unwrap();
+    assert_eq!(u.entry(id.clone()).unwrap().password_history_len, 1);
+    u.delete_entry(id.clone(), 4000).unwrap();
+    assert!(matches!(u.entry(id), Err(FfiError::NotFound)));
+}
+
+#[test]
+fn ffi_error_mapping() {
+    assert!(matches!(
+        create_vault("short".into(), DEVICE.into(), 0),
+        Err(FfiError::WeakPassword)
+    ));
+    assert!(matches!(
+        create_vault(PASSWORD.into(), "not-a-uuid".into(), 0),
+        Err(FfiError::InvalidArgument { .. })
+    ));
+    let v = create_vault(PASSWORD.into(), DEVICE.into(), 0)
+        .unwrap()
+        .vault;
+    let bytes = v.to_bytes().unwrap();
+    assert!(matches!(
+        FfiVault::unlock(
+            bytes.clone(),
+            "wrong wrong wrong wrong".into(),
+            DEVICE.into()
+        ),
+        Err(FfiError::WrongPassword)
+    ));
+    assert!(matches!(
+        FfiVault::unlock(vec![1, 2, 3], PASSWORD.into(), DEVICE.into()),
+        Err(FfiError::Corrupt)
+    ));
+    assert!(matches!(
+        v.entry("zzz".into()),
+        Err(FfiError::InvalidArgument { .. })
+    ));
+    assert!(matches!(v.entry(DEVICE.into()), Err(FfiError::NotFound)));
+    let mut bad = default_rule();
+    bad.length = 3;
+    assert!(matches!(
+        v.set_site_rule("example.com".into(), bad, 1),
+        Err(FfiError::InvalidRule { .. })
+    ));
+    // KeyRotated carries the remote key id; adopting it recovers.
+    let other = FfiVault::unlock(bytes.clone(), PASSWORD.into(), DEVICE.into()).unwrap();
+    let new_pw = "another long passphrase here";
+    other.change_password(new_pw.into(), 5).unwrap();
+    let rotated = other.to_bytes().unwrap();
+    assert!(matches!(
+        v.merge_remote(rotated.clone(), 6),
+        Err(FfiError::KeyRotated { remote_key_id: 2 })
+    ));
+    v.adopt_rotated(rotated, new_pw.into(), 7).unwrap();
+    assert_eq!(v.key_id().unwrap(), 2);
+}
+
+#[test]
+fn ffi_csv_rules_generator() {
+    let v = create_vault(PASSWORD.into(), DEVICE.into(), 0)
+        .unwrap()
+        .vault;
+    let csv = "name,url,username,password,note\nA,https://a.com,u,p,\n,,,,\n";
+    let r = v.import_csv(csv.into(), 10).unwrap();
+    assert_eq!(r.imported, 1);
+    assert_eq!(r.skipped.len(), 1);
+    assert_eq!(r.skipped[0].row, 2);
+    assert!(v.export_csv().unwrap().contains("a.com"));
+    let mut rule = default_rule();
+    rule.length = 12;
+    v.set_site_rule("https://shop.example.com".into(), rule, 11)
+        .unwrap();
+    assert_eq!(v.site_rule("example.com".into()).unwrap().length, 12);
+    let pw = generate(default_rule()).unwrap();
+    assert_eq!(pw.chars().count(), 20);
+    let s = strength(pw);
+    assert_eq!(s.level, StrengthLevel::Strong);
+    let p = generate_passphrase(PassphraseRule {
+        words: 4,
+        separator: " ".into(),
+        capitalize: true,
+        add_digit: false,
+    })
+    .unwrap();
+    assert_eq!(p.split(' ').count(), 4);
+    assert_eq!(default_passphrase_rule().words, 5);
+}
+
+#[test]
+fn ffi_vectors_v1_decode() {
+    let v: Value = serde_json::from_str(include_str!("../../core/tests/vectors/v1.json")).unwrap();
+    let hex = v["file_hex"].as_str().unwrap();
+    let file: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    let h = FfiVault::unlock(
+        file.clone(),
+        v["password"].as_str().unwrap().into(),
+        DEVICE.into(),
+    )
+    .unwrap();
+    let expected: Value = serde_json::from_str(v["vault_json"].as_str().unwrap()).unwrap();
+    let n = expected["entries"].as_object().map_or(0, |m| m.len());
+    assert_eq!(h.entries().unwrap().len(), n);
+    let h2 = FfiVault::unlock_with_recovery(
+        file,
+        v["recovery_key"].as_str().unwrap().into(),
+        DEVICE.into(),
+    )
+    .unwrap();
+    assert_eq!(h2.key_id().unwrap(), 1);
+}
