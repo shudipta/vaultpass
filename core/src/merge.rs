@@ -25,9 +25,13 @@ use crate::model::{
 pub const TOMBSTONE_TTL_MS: u64 = 180 * 24 * 60 * 60 * 1000;
 
 /// Merge two replicas. The result does not depend on argument order.
-/// Tombstones with `wall_ms < now_ms - 180 days` are pruned.
+///
+/// Tombstones with `wall_ms < min(now_ms, newest wall_ms in a or b) - 180 days` are
+/// pruned. Capping by the newest timestamp in the data means a device whose clock is
+/// far ahead cannot prune tombstones that are fresh by everyone else's clock.
 pub fn merge(a: &Vault, b: &Vault, now_ms: u64) -> Vault {
-    let cutoff = now_ms.saturating_sub(TOMBSTONE_TTL_MS);
+    let newest = max_wall_ms(a).max(max_wall_ms(b));
+    let cutoff = now_ms.min(newest).saturating_sub(TOMBSTONE_TTL_MS);
     let mut out = Vault::default();
 
     let mut tombstones = a.tombstones.clone();
@@ -77,6 +81,23 @@ pub fn merge(a: &Vault, b: &Vault, now_ms: u64) -> Vault {
         }
     }
     out
+}
+
+/// The newest `wall_ms` of any timestamp in `v` (0 for an empty vault).
+fn max_wall_ms(v: &Vault) -> u64 {
+    let entries = v.entries.values().chain(v.deleted.values()).flat_map(|e| {
+        e.field_versions()
+            .into_iter()
+            .map(|(_, _, h)| h.wall_ms)
+            .chain(e.password_history.iter().map(|h| h.replaced_at.wall_ms))
+            .chain(e.conflicts.iter().map(|c| c.hlc.wall_ms))
+            .collect::<Vec<_>>()
+    });
+    entries
+        .chain(v.tombstones.values().map(|t| t.hlc.wall_ms))
+        .chain(v.site_rules.values().map(|r| r.hlc.wall_ms))
+        .max()
+        .unwrap_or(0)
 }
 
 /// Higher hlc wins; on an (impossible in practice) hlc tie, compare the rule itself.

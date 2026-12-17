@@ -254,17 +254,48 @@ fn resurrection_is_order_independent() {
 fn old_tombstones_pruned_after_180_days() {
     let (mut a, b, id) = two_devices();
     delete(&mut a, id, T0 + 10);
-    let fresh = merge(&a.vault, &Vault::default(), T0 + 179 * DAY_MS);
+    // Pruning needs data newer than the tombstone by 180 days: here, an entry created
+    // 181 days later (the cutoff is capped by the newest timestamp in the inputs).
+    let later_id = Uuid::from_u128(43);
+    let mut later = Vault::default();
+    let h = a.clock.now(T0 + 181 * DAY_MS);
+    later.entries.insert(later_id, new_entry(later_id, h, "p1"));
+
+    let fresh = merge(&a.vault, &later, T0 + 179 * DAY_MS);
     assert!(fresh.tombstones.contains_key(&id));
-    let old = merge(&a.vault, &Vault::default(), T0 + 181 * DAY_MS);
+    let old = merge(&a.vault, &later, T0 + 181 * DAY_MS);
     assert!(old.tombstones.is_empty());
+    // Without newer data, a clock 181 days on alone does not prune.
+    let idle = merge(&a.vault, &Vault::default(), T0 + 181 * DAY_MS);
+    assert!(idle.tombstones.contains_key(&id));
     // A pruned tombstone takes its soft-deleted data with it.
     let dead = merge(&a.vault, &b.vault, T0 + 179 * DAY_MS);
     assert!(!dead.entries.contains_key(&id));
-    let pruned = merge(&dead, &Vault::default(), T0 + 181 * DAY_MS);
-    assert!(pruned.entries.is_empty());
+    let pruned = merge(&dead, &later, T0 + 181 * DAY_MS);
+    assert!(!pruned.entries.contains_key(&id));
     assert!(pruned.deleted.is_empty());
     assert!(pruned.tombstones.is_empty());
+}
+
+/// A device whose wall clock is far in the future must not prune a fresh tombstone:
+/// the prune cutoff is capped by the newest timestamp in the data being merged.
+#[test]
+fn far_future_clock_does_not_prune_fresh_tombstone() {
+    let (mut a, b, id) = two_devices();
+    let stale = b.vault.clone();
+    delete(&mut a, id, T0 + 10);
+    // Device C, its clock in 2040, merges A's upload and re-uploads it.
+    let c_upload = merge(&a.vault, &Vault::default(), WALL_2040);
+    assert!(
+        c_upload.tombstones.contains_key(&id),
+        "fresh tombstone pruned by a far-future clock"
+    );
+    // A device that never saw the delete syncs C's upload: the entry stays deleted.
+    let b_after = merge(&stale, &c_upload, T0 + 20);
+    assert!(
+        !b_after.entries.contains_key(&id),
+        "deleted entry resurrected"
+    );
 }
 
 #[test]
