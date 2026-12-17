@@ -15,7 +15,7 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: cargo test --workspace --locked
   wasm:
     runs-on: ubuntu-latest
     steps:
@@ -29,7 +29,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: wasm-pack
-      - run: wasm-pack test --node core-wasm
-      - run: wasm-pack build core-wasm --release --target web
+      - run: wasm-pack test --node core-wasm --locked
+      - run: wasm-pack build core-wasm --release --target web --locked
       - name: wasm size
         run: ls -l core-wasm/pkg/*_bg.wasm
