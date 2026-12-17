@@ -286,3 +286,11 @@ fn default_generated_passwords_are_strong() {
         assert_eq!(strength(b), Strength::Strong, "{} -> {b}", &*p);
     }
 }
+
+#[test]
+fn keyboard_walks_are_weak() {
+    for pw in ["!QAZ@WSX#EDC", "1qaz2wsx3edc4rfv"] {
+        let b = estimate_entropy_bits(pw);
+        assert!(b < 50.0, "{pw} -> {b}");
+    }
+}

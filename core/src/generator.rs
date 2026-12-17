@@ -282,6 +282,62 @@ fn leet_normalize(chars: &[char], one_as: char) -> Zeroizing<Vec<char>> {
     )
 }
 
+/// Keyboard lines (US QWERTY, unshifted): rows, then `1qaz`-style columns. Two keys
+/// next to each other on one line are a keyboard-walk step.
+const KEYBOARD_LINES: [&str; 14] = [
+    "`1234567890-=",
+    "qwertyuiop[]\\",
+    "asdfghjkl;'",
+    "zxcvbnm,./",
+    "1qaz",
+    "2wsx",
+    "3edc",
+    "4rfv",
+    "5tgb",
+    "6yhn",
+    "7ujm",
+    "8ik,",
+    "9ol.",
+    "0p;/",
+];
+
+/// The unshifted key for `c` (lowercase letter, shifted symbol to its key).
+fn unshift(c: char) -> char {
+    const SHIFTED: &str = "~!@#$%^&*()_+{}|:\"<>?";
+    const PLAIN: &str = "`1234567890-=[]\\;',./";
+    match SHIFTED.chars().position(|s| s == c) {
+        Some(i) => PLAIN.chars().nth(i).unwrap_or(c),
+        None => c.to_ascii_lowercase(),
+    }
+}
+
+/// Directions in which `a -> b` is a sequence step, as a bit set: bit 0/1 for a
+/// +1/-1 character-code step between alphanumerics, bits `2 + 2*line (+1)` for a
+/// forward (backward) step along keyboard line `line` (shifted forms included).
+fn step_dirs(a: char, b: char) -> u64 {
+    let mut dirs = 0u64;
+    if a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric() {
+        match b as i32 - a as i32 {
+            1 => dirs |= 1,
+            -1 => dirs |= 2,
+            _ => {}
+        }
+    }
+    let (ua, ub) = (unshift(a), unshift(b));
+    for (line, keys) in KEYBOARD_LINES.iter().enumerate() {
+        let keys: Vec<char> = keys.chars().collect();
+        if let Some(p) = keys.iter().position(|&k| k == ua) {
+            if keys.get(p + 1) == Some(&ub) {
+                dirs |= 1 << (2 + 2 * line);
+            }
+            if p > 0 && keys[p - 1] == ub {
+                dirs |= 1 << (3 + 2 * line);
+            }
+        }
+    }
+    dirs
+}
+
 /// Estimate entropy of an arbitrary password.
 ///
 /// Pool size: 26 per letter case present, 10 for digits, 33 for any other
@@ -296,10 +352,12 @@ fn leet_normalize(chars: &[char], one_as: char) -> Zeroizing<Vec<char>> {
 /// substitution was needed. A 4-digit run 1900-2099 costs `log2(200)`. The
 /// cheapest segmentation is chosen by dynamic programming.
 ///
-/// Penalties, applied only to characters not covered by a dictionary span: a
-/// run of n identical chars (n >= 3) loses `(n-1)` chars' worth of bits; a
-/// +1/-1 sequence of n alphanumerics (n >= 3, e.g. `abc`, `321`) loses
-/// `(n-1) * (log2(pool) - 1)`. Result floors at 0.
+/// Penalties, applied only to characters not covered by a span: a run of n
+/// identical chars (n >= 3) loses `(n-1)` chars' worth of bits; a sequence of n
+/// chars (n >= 3) stepping in one direction loses `(n-1) * (log2(pool) - 1)`.
+/// A step is +1/-1 between alphanumerics (`abc`, `321`) or to the next key
+/// along a QWERTY row or `1qaz`-style column, shifted forms included (`qwe`,
+/// `1qaz`, `!QAZ`). Result floors at 0.
 pub fn estimate_entropy_bits(password: &str) -> f64 {
     let chars: Zeroizing<Vec<char>> = Zeroizing::new(password.chars().collect());
     let n = chars.len();
@@ -408,24 +466,21 @@ pub fn estimate_entropy_bits(password: &str) -> f64 {
         }
         i = j;
     }
-    let seq_step = |a: usize, b: usize| -> Option<i32> {
-        if !(free(a)
-            && free(b)
-            && chars[a].is_ascii_alphanumeric()
-            && chars[b].is_ascii_alphanumeric())
-        {
-            return None;
-        }
-        match chars[b] as i32 - chars[a] as i32 {
-            d @ (1 | -1) => Some(d),
-            _ => None,
+    let seq_step = |a: usize, b: usize| -> u64 {
+        if free(a) && free(b) {
+            step_dirs(chars[a], chars[b])
+        } else {
+            0
         }
     };
     let mut i = 0;
     while i + 1 < n {
-        if let Some(d) = seq_step(i, i + 1) {
+        let mut dirs = seq_step(i, i + 1);
+        if dirs != 0 {
+            // Extend while some direction is shared by every step so far.
             let mut j = i + 1;
-            while j + 1 < n && seq_step(j, j + 1) == Some(d) {
+            while j + 1 < n && dirs & seq_step(j, j + 1) != 0 {
+                dirs &= seq_step(j, j + 1);
                 j += 1;
             }
             let len = j - i + 1;
