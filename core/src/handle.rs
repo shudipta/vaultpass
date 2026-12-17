@@ -385,6 +385,14 @@ impl VaultHandle {
     /// key. The old key is kept in memory (see [`VaultHandle::merge_remote`] and
     /// [`VaultHandle::reencrypt_old`]). `WeakPassword` below 50 bits. `now_ms` is
     /// unused today; kept for API stability.
+    ///
+    /// The previous key (`prev_vk`) is in memory only and single-slot: it is lost
+    /// when the handle is dropped and replaced by the next rotation. After rotating,
+    /// any file this handle still accepts under the previous key may have been
+    /// written by someone who knows the old password (the reason for rotating may be
+    /// that it leaked). Callers must snapshot their backups *before* rotating and
+    /// re-encrypt only those local snapshots, never files fetched afterwards
+    /// (Plan 3 will enforce this).
     pub fn change_password(&mut self, new_password: &str, _now_ms: u64) -> Result<RecoveryKey> {
         check_master(new_password)?;
         let key_id = self.header.key_id.checked_add(1).ok_or(VpError::Corrupt)?;
@@ -407,6 +415,12 @@ impl VaultHandle {
 
     /// Re-encrypt a file written under the previous (or current) key so it opens
     /// with the current password and recovery key. For rotating backups.
+    ///
+    /// The previous key is in memory only and single-slot (see
+    /// [`VaultHandle::change_password`]). A file that decrypts under it may come from
+    /// anyone holding the old password, so pass only local backup snapshots taken
+    /// before the rotation; re-encrypting anything else launders it under the new
+    /// key (Plan 3 will enforce this).
     pub fn reencrypt_old(&self, old_file: &[u8]) -> Result<Vec<u8>> {
         let vault = self.decode_own(old_file)?;
         self.encode_verified(&vault)
