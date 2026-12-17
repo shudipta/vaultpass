@@ -5,7 +5,8 @@
 //!   A poisoned mutex maps to `FfiError::Corrupt`, never a panic.
 //! - `create_vault` is a free function (UniFFI constructors can only return the
 //!   object itself) returning the `CreatedVault` record `{ vault, recovery_key }`.
-//! - Ids and the device id are UUID strings (a malformed one is `InvalidArgument`);
+//! - Entry ids are UUID strings (a malformed one is `InvalidArgument`); core
+//!   generates a fresh device id per session, so callers never pass one;
 //!   time is `now_ms: u64`, never read from a clock here; sizes are `u32`.
 //! - `FfiError` mirrors every `VpError` variant, plus `InvalidArgument`.
 //! - `matches(url)` passes `android://<package>` URLs through to core unchanged: that
@@ -241,10 +242,9 @@ impl FfiVault {
 
 /// Create a new empty vault with default KDF parameters.
 #[uniffi::export]
-pub fn create_vault(password: String, device_id: String, now_ms: u64) -> FfiResult<CreatedVault> {
+pub fn create_vault(password: String, now_ms: u64) -> FfiResult<CreatedVault> {
     let password = Zeroizing::new(password);
-    let (h, recovery) =
-        vp::VaultHandle::create(&password, KdfParams::default(), uuid(&device_id)?, now_ms)?;
+    let (h, recovery) = vp::VaultHandle::create(&password, KdfParams::default(), now_ms)?;
     Ok(CreatedVault {
         vault: FfiVault::new(h),
         recovery_key: recovery.as_str().to_owned(),
@@ -254,26 +254,16 @@ pub fn create_vault(password: String, device_id: String, now_ms: u64) -> FfiResu
 #[uniffi::export]
 impl FfiVault {
     #[uniffi::constructor]
-    pub fn unlock(bytes: Vec<u8>, password: String, device_id: String) -> FfiResult<Arc<FfiVault>> {
+    pub fn unlock(bytes: Vec<u8>, password: String) -> FfiResult<Arc<FfiVault>> {
         let password = Zeroizing::new(password);
-        Ok(FfiVault::new(vp::VaultHandle::unlock(
-            &bytes,
-            &password,
-            uuid(&device_id)?,
-        )?))
+        Ok(FfiVault::new(vp::VaultHandle::unlock(&bytes, &password)?))
     }
 
     #[uniffi::constructor]
-    pub fn unlock_with_recovery(
-        bytes: Vec<u8>,
-        recovery: String,
-        device_id: String,
-    ) -> FfiResult<Arc<FfiVault>> {
+    pub fn unlock_with_recovery(bytes: Vec<u8>, recovery: String) -> FfiResult<Arc<FfiVault>> {
         let recovery = Zeroizing::new(recovery);
         Ok(FfiVault::new(vp::VaultHandle::unlock_with_recovery(
-            &bytes,
-            &recovery,
-            uuid(&device_id)?,
+            &bytes, &recovery,
         )?))
     }
 

@@ -9,10 +9,6 @@ const PW: &str = "Tq8#vL2!pZ9@rX4m";
 const PW2: &str = "N7$kW3^bQ1&yH6*c";
 const T0: u64 = 1_700_000_000_000;
 
-fn dev(n: u8) -> Uuid {
-    Uuid::from_bytes([n; 16])
-}
-
 fn new_entry(title: &str, url: &str, user: &str, pass: &str) -> NewEntry {
     NewEntry {
         title: title.to_string(),
@@ -24,9 +20,7 @@ fn new_entry(title: &str, url: &str, user: &str, pass: &str) -> NewEntry {
 }
 
 fn fresh() -> VaultHandle {
-    VaultHandle::create(PW, KdfParams::default(), dev(1), T0)
-        .unwrap()
-        .0
+    VaultHandle::create(PW, KdfParams::default(), T0).unwrap().0
 }
 
 fn patch() -> EntryPatch {
@@ -44,7 +38,7 @@ fn patch_with(f: impl FnOnce(&mut EntryPatch)) -> EntryPatch {
 fn two_devices() -> (VaultHandle, VaultHandle, Uuid) {
     let mut a = fresh();
     let id = a.add_entry(new_entry("Site", "https://site.com", "alice", "pw-1"), T0);
-    let b = VaultHandle::unlock(&a.to_bytes().unwrap(), PW, dev(2)).unwrap();
+    let b = VaultHandle::unlock(&a.to_bytes().unwrap(), PW).unwrap();
     (a, b, id)
 }
 
@@ -63,7 +57,7 @@ fn create_unlock_roundtrip() {
         T0 + 1,
     );
     let bytes = h.to_bytes().unwrap();
-    let u = VaultHandle::unlock(&bytes, PW, dev(2)).unwrap();
+    let u = VaultHandle::unlock(&bytes, PW).unwrap();
     assert_eq!(u.vault_id(), h.vault_id());
     assert_eq!(u.key_id(), 1);
     let e = u.entry(id).unwrap();
@@ -81,7 +75,7 @@ fn create_unlock_roundtrip() {
 #[test]
 fn weak_master_rejected() {
     for weak in ["password123", "", "aaaaaaaaaaaaaaaa", "Password1!"] {
-        let r = VaultHandle::create(weak, KdfParams::default(), dev(1), T0);
+        let r = VaultHandle::create(weak, KdfParams::default(), T0);
         assert_eq!(r.err(), Some(VpError::WeakPassword), "{weak:?}");
     }
     let weak_kdf = KdfParams {
@@ -89,26 +83,26 @@ fn weak_master_rejected() {
         t: 1,
         p: 1,
     };
-    let r = VaultHandle::create(PW, weak_kdf, dev(1), T0);
+    let r = VaultHandle::create(PW, weak_kdf, T0);
     assert_eq!(r.err(), Some(VpError::WeakKdfParams));
 }
 
 #[test]
 fn wrong_password() {
     let bytes = fresh().to_bytes().unwrap();
-    let r = VaultHandle::unlock(&bytes, PW2, dev(1));
+    let r = VaultHandle::unlock(&bytes, PW2);
     assert_eq!(r.err(), Some(VpError::WrongPassword));
 }
 
 #[test]
 fn recovery_unlock() {
-    let (mut h, rk) = VaultHandle::create(PW, KdfParams::default(), dev(1), T0).unwrap();
+    let (mut h, rk) = VaultHandle::create(PW, KdfParams::default(), T0).unwrap();
     let id = h.add_entry(new_entry("A", "a.com", "u", "p"), T0);
     let bytes = h.to_bytes().unwrap();
     let lower = rk.as_str().to_lowercase();
-    let u = VaultHandle::unlock_with_recovery(&bytes, &lower, dev(2)).unwrap();
+    let u = VaultHandle::unlock_with_recovery(&bytes, &lower).unwrap();
     assert_eq!(u.entry(id).unwrap().password, "p");
-    let bad = VaultHandle::unlock_with_recovery(&bytes, "0000-0000", dev(2));
+    let bad = VaultHandle::unlock_with_recovery(&bytes, "0000-0000");
     assert!(bad.is_err());
 }
 
@@ -247,7 +241,7 @@ fn delete_hides_entry_and_survives_stale_peer() {
     let mut b = b;
     b.merge_remote(&a_bytes, T0 + 30).unwrap();
     assert_eq!(b.entry(id).err(), Some(VpError::NotFound));
-    let c = VaultHandle::unlock(&a_bytes, PW, dev(3)).unwrap();
+    let c = VaultHandle::unlock(&a_bytes, PW).unwrap();
     assert_eq!(c.entry(id).err(), Some(VpError::NotFound));
     assert!(c.matches("https://site.com").is_empty());
 }
@@ -271,7 +265,7 @@ fn concurrent_edit_resurrects_deleted_entry() {
 
 #[test]
 fn change_password_old_stops_working() {
-    let (mut h, old_rk) = VaultHandle::create(PW, KdfParams::default(), dev(1), T0).unwrap();
+    let (mut h, old_rk) = VaultHandle::create(PW, KdfParams::default(), T0).unwrap();
     let id = h.add_entry(new_entry("A", "a.com", "u", "p"), T0);
     assert_eq!(
         h.change_password("password123", T0 + 1).err(),
@@ -285,16 +279,16 @@ fn change_password_old_stops_working() {
     assert_eq!(read_header(&bytes).unwrap().key_id, 2);
 
     assert_eq!(
-        VaultHandle::unlock(&bytes, PW, dev(2)).err(),
+        VaultHandle::unlock(&bytes, PW).err(),
         Some(VpError::WrongPassword)
     );
     assert_eq!(
-        VaultHandle::unlock_with_recovery(&bytes, old_rk.as_str(), dev(2)).err(),
+        VaultHandle::unlock_with_recovery(&bytes, old_rk.as_str()).err(),
         Some(VpError::WrongPassword)
     );
-    let u = VaultHandle::unlock(&bytes, PW2, dev(2)).unwrap();
+    let u = VaultHandle::unlock(&bytes, PW2).unwrap();
     assert_eq!(u.entry(id).unwrap().password, "p");
-    let r = VaultHandle::unlock_with_recovery(&bytes, new_rk.as_str(), dev(2)).unwrap();
+    let r = VaultHandle::unlock_with_recovery(&bytes, new_rk.as_str()).unwrap();
     assert_eq!(r.key_id(), 2);
 }
 
@@ -327,10 +321,10 @@ fn reencrypt_old_backup_opens_with_new_password() {
     h.change_password(PW2, T0 + 1).unwrap();
     let rewrapped = h.reencrypt_old(&old_backup).unwrap();
     assert_eq!(read_header(&rewrapped).unwrap().key_id, 2);
-    let u = VaultHandle::unlock(&rewrapped, PW2, dev(2)).unwrap();
+    let u = VaultHandle::unlock(&rewrapped, PW2).unwrap();
     assert_eq!(u.entry(id).unwrap().password, "p");
     assert_eq!(
-        VaultHandle::unlock(&rewrapped, PW, dev(2)).err(),
+        VaultHandle::unlock(&rewrapped, PW).err(),
         Some(VpError::WrongPassword)
     );
 }
@@ -363,7 +357,7 @@ fn site_rule_persists_across_save() {
         h.set_site_rule("example.com", bad, T0),
         Err(VpError::InvalidRule(_))
     ));
-    let u = VaultHandle::unlock(&h.to_bytes().unwrap(), PW, dev(2)).unwrap();
+    let u = VaultHandle::unlock(&h.to_bytes().unwrap(), PW).unwrap();
     assert_eq!(u.site_rule("example.com"), rule);
     assert_eq!(u.site_rule("https://www.example.com/x"), rule);
     assert_eq!(u.site_rule(" EXAMPLE.COM "), rule);
@@ -384,7 +378,7 @@ fn clock_observes_vault_after_unlock() {
     };
     a.set_site_rule("example.com", r1, T0 + 1_000_000).unwrap();
     let a_bytes = a.to_bytes().unwrap();
-    let mut b = VaultHandle::unlock(&a_bytes, PW, dev(2)).unwrap();
+    let mut b = VaultHandle::unlock(&a_bytes, PW).unwrap();
     // B's wall clock is far behind.
     b.set_site_rule("example.com", r2.clone(), T0).unwrap();
     b.merge_remote(&a_bytes, T0).unwrap();
@@ -420,13 +414,13 @@ fn to_bytes_verifies() {
     // Same header (no KDF rerun per save), fresh body nonce.
     assert_eq!(read_header(&b1).unwrap(), read_header(&b2).unwrap());
     assert_ne!(b1, b2);
-    let u = VaultHandle::unlock(&b2, PW, dev(2)).unwrap();
+    let u = VaultHandle::unlock(&b2, PW).unwrap();
     assert_eq!(u.entries(), h.entries());
     // Tampering is detected on read.
     let mut bad = b1.clone();
     let last = bad.len() - 1;
     bad[last] ^= 1;
-    assert!(VaultHandle::unlock(&bad, PW, dev(2)).is_err());
+    assert!(VaultHandle::unlock(&bad, PW).is_err());
 }
 
 #[test]
@@ -529,10 +523,10 @@ fn adopt_rotated_keeps_local_unsynced_edits() {
 
     let b_bytes = b.to_bytes().unwrap();
     assert_eq!(
-        VaultHandle::unlock(&b_bytes, PW, dev(3)).err(),
+        VaultHandle::unlock(&b_bytes, PW).err(),
         Some(VpError::WrongPassword)
     );
-    let c = VaultHandle::unlock(&b_bytes, PW2, dev(3)).unwrap();
+    let c = VaultHandle::unlock(&b_bytes, PW2).unwrap();
     assert_eq!(c.entry(id).unwrap().username, "bob");
     // A reads B's file directly (same header now), and they converge.
     a.merge_remote(&b_bytes, T0 + 30).unwrap();
@@ -549,7 +543,7 @@ fn adopt_rotated_with_recovery_works() {
         .unwrap();
     assert_eq!(b.key_id(), 2);
     assert_eq!(b.entry(id).unwrap().username, "bob");
-    let c = VaultHandle::unlock(&b.to_bytes().unwrap(), PW2, dev(3)).unwrap();
+    let c = VaultHandle::unlock(&b.to_bytes().unwrap(), PW2).unwrap();
     assert_eq!(c.entry(id).unwrap().username, "bob");
 }
 
@@ -577,12 +571,12 @@ fn adopt_rotated_wrong_password_leaves_self_unchanged() {
         read_header(&after_bytes).unwrap(),
         read_header(&before_bytes).unwrap()
     );
-    assert!(VaultHandle::unlock(&after_bytes, PW, dev(3)).is_ok());
+    assert!(VaultHandle::unlock(&after_bytes, PW).is_ok());
 }
 
 #[test]
 fn adopt_rotated_foreign_vault_is_corrupt() {
-    let (mut b, _) = VaultHandle::create(PW, KdfParams::default(), dev(2), T0).unwrap();
+    let (mut b, _) = VaultHandle::create(PW, KdfParams::default(), T0).unwrap();
     let other = fresh().to_bytes().unwrap();
     assert_eq!(
         b.adopt_rotated(&other, PW, T0).err(),
@@ -618,4 +612,44 @@ fn concurrent_rotations_report_key_rotated() {
     assert_eq!(a.entries(), b.entries());
     // B can still read a file it wrote under its own (now replaced) rotation.
     b.merge_remote(&b_bytes, T0 + 40).unwrap();
+}
+
+/// A device restores an old local snapshot after its edit was uploaded, then edits the
+/// same field twice. Each unlock is a new session with a fresh device id, so the
+/// restored session's edits cannot reuse the uploaded edit's dot.
+#[test]
+fn device_rollback_does_not_lose_edit() {
+    let mut h = fresh();
+    let id = h.add_entry(new_entry("Site", "https://site.com", "alice", "pw-1"), T0);
+    let snapshot = h.to_bytes().unwrap();
+    h.update_entry(
+        id,
+        patch_with(|p| p.notes = Some("X important".into())),
+        T0 + 10,
+    )
+    .unwrap();
+    let remote = h.to_bytes().unwrap();
+    drop(h);
+
+    let mut restored = VaultHandle::unlock(&snapshot, PW).unwrap();
+    restored
+        .update_entry(id, patch_with(|p| p.notes = Some("Y".into())), T0 + 20)
+        .unwrap();
+    restored
+        .update_entry(id, patch_with(|p| p.notes = Some("Z".into())), T0 + 30)
+        .unwrap();
+    restored.merge_remote(&remote, T0 + 40).unwrap();
+
+    let e = restored.entry(id).unwrap();
+    assert_eq!(e.notes, "Z");
+    assert!(
+        e.has_conflicts,
+        "the uploaded edit must be recorded as a conflict"
+    );
+    // The uploaded edit survives a round trip through a peer too.
+    let mut peer = VaultHandle::unlock(&remote, PW).unwrap();
+    peer.merge_remote(&restored.to_bytes().unwrap(), T0 + 50)
+        .unwrap();
+    assert_eq!(peer.entry(id).unwrap().notes, "Z");
+    assert!(peer.entry(id).unwrap().has_conflicts);
 }

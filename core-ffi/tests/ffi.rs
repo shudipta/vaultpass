@@ -3,7 +3,8 @@
 use core_ffi::*;
 use serde_json::Value;
 
-const DEVICE: &str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+/// A well-formed id that no entry has.
+const MISSING_ID: &str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 const PASSWORD: &str = "correct horse battery staple";
 
 fn new_entry(title: &str, url: &str, pw: &str) -> NewEntry {
@@ -18,7 +19,7 @@ fn new_entry(title: &str, url: &str, pw: &str) -> NewEntry {
 
 #[test]
 fn ffi_create_unlock() {
-    let c = create_vault(PASSWORD.into(), DEVICE.into(), 1000).unwrap();
+    let c = create_vault(PASSWORD.into(), 1000).unwrap();
     assert_eq!(c.recovery_key.split('-').count(), 13);
     let v = c.vault;
     let id = v
@@ -27,7 +28,7 @@ fn ffi_create_unlock() {
     v.add_entry(new_entry("App", "android://com.example.app", "pw2"), 2001)
         .unwrap();
     let bytes = v.to_bytes().unwrap();
-    let u = FfiVault::unlock(bytes.clone(), PASSWORD.into(), DEVICE.into()).unwrap();
+    let u = FfiVault::unlock(bytes.clone(), PASSWORD.into()).unwrap();
     let e = u.entry(id.clone()).unwrap();
     assert_eq!(e.title, "Site");
     assert_eq!(e.password, "pw1");
@@ -43,7 +44,7 @@ fn ffi_create_unlock() {
     let m = u.matches("android://com.example.app".into()).unwrap();
     assert_eq!(m.len(), 1);
     assert_eq!(m[0].title, "App");
-    let r = FfiVault::unlock_with_recovery(bytes, c.recovery_key, DEVICE.into()).unwrap();
+    let r = FfiVault::unlock_with_recovery(bytes, c.recovery_key).unwrap();
     assert_eq!(r.key_id().unwrap(), 1);
     u.update_entry(
         id.clone(),
@@ -62,34 +63,27 @@ fn ffi_create_unlock() {
 #[test]
 fn ffi_error_mapping() {
     assert!(matches!(
-        create_vault("short".into(), DEVICE.into(), 0),
+        create_vault("short".into(), 0),
         Err(FfiError::WeakPassword)
     ));
-    assert!(matches!(
-        create_vault(PASSWORD.into(), "not-a-uuid".into(), 0),
-        Err(FfiError::InvalidArgument { .. })
-    ));
-    let v = create_vault(PASSWORD.into(), DEVICE.into(), 0)
-        .unwrap()
-        .vault;
+    let v = create_vault(PASSWORD.into(), 0).unwrap().vault;
     let bytes = v.to_bytes().unwrap();
     assert!(matches!(
-        FfiVault::unlock(
-            bytes.clone(),
-            "wrong wrong wrong wrong".into(),
-            DEVICE.into()
-        ),
+        FfiVault::unlock(bytes.clone(), "wrong wrong wrong wrong".into()),
         Err(FfiError::WrongPassword)
     ));
     assert!(matches!(
-        FfiVault::unlock(vec![1, 2, 3], PASSWORD.into(), DEVICE.into()),
+        FfiVault::unlock(vec![1, 2, 3], PASSWORD.into()),
         Err(FfiError::Corrupt)
     ));
     assert!(matches!(
         v.entry("zzz".into()),
         Err(FfiError::InvalidArgument { .. })
     ));
-    assert!(matches!(v.entry(DEVICE.into()), Err(FfiError::NotFound)));
+    assert!(matches!(
+        v.entry(MISSING_ID.into()),
+        Err(FfiError::NotFound)
+    ));
     let mut bad = default_rule();
     bad.length = 3;
     assert!(matches!(
@@ -97,7 +91,7 @@ fn ffi_error_mapping() {
         Err(FfiError::InvalidRule { .. })
     ));
     // KeyRotated carries the remote key id; adopting it recovers.
-    let other = FfiVault::unlock(bytes.clone(), PASSWORD.into(), DEVICE.into()).unwrap();
+    let other = FfiVault::unlock(bytes.clone(), PASSWORD.into()).unwrap();
     let new_pw = "another long passphrase here";
     other.change_password(new_pw.into(), 5).unwrap();
     let rotated = other.to_bytes().unwrap();
@@ -111,9 +105,7 @@ fn ffi_error_mapping() {
 
 #[test]
 fn ffi_csv_rules_generator() {
-    let v = create_vault(PASSWORD.into(), DEVICE.into(), 0)
-        .unwrap()
-        .vault;
+    let v = create_vault(PASSWORD.into(), 0).unwrap().vault;
     let csv = "name,url,username,password,note\nA,https://a.com,u,p,\n,,,,\n";
     let r = v.import_csv(csv.into(), 10).unwrap();
     assert_eq!(r.imported, 1);
@@ -153,18 +145,10 @@ fn ffi_vectors_v1_decode() {
     assert!(!entries.is_empty());
     let text = |f: &Value| f["value"].as_str().unwrap().to_owned();
 
-    let by_password = FfiVault::unlock(
-        file.clone(),
-        v["password"].as_str().unwrap().into(),
-        DEVICE.into(),
-    )
-    .unwrap();
-    let by_recovery = FfiVault::unlock_with_recovery(
-        file,
-        v["recovery_key"].as_str().unwrap().into(),
-        DEVICE.into(),
-    )
-    .unwrap();
+    let by_password =
+        FfiVault::unlock(file.clone(), v["password"].as_str().unwrap().into()).unwrap();
+    let by_recovery =
+        FfiVault::unlock_with_recovery(file, v["recovery_key"].as_str().unwrap().into()).unwrap();
     for h in [&by_password, &by_recovery] {
         // The vector's header carries vault id aaaaaaaa-... (16 x 0xaa) and key id 1.
         assert_eq!(

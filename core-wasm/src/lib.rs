@@ -3,8 +3,8 @@
 //!
 //! Conventions:
 //! - Entries, patches, rules and reports cross as plain JS objects (camelCase keys)
-//!   via `serde-wasm-bindgen`; vault files cross as `Uint8Array`; ids and the device
-//!   id are UUID strings; time is `nowMs` (a non-negative number of milliseconds
+//!   via `serde-wasm-bindgen`; vault files cross as `Uint8Array`; entry ids are
+//!   UUID strings (core generates a fresh device id per session); time is `nowMs` (a non-negative number of milliseconds
 //!   since the epoch), never read from a clock here.
 //! - `WasmVault.create` returns a plain object `{ vault, recoveryKey }`.
 //! - Every failure throws a JS `Error` whose `name` is the `VpError` variant name
@@ -196,11 +196,10 @@ pub struct WasmVault {
 #[wasm_bindgen]
 impl WasmVault {
     /// `{ vault: WasmVault, recoveryKey: string }`; show the recovery key once.
-    pub fn create(password: &str, device_id: &str, now_ms: f64) -> JsResult<JsValue> {
+    pub fn create(password: &str, now_ms: f64) -> JsResult<JsValue> {
         let (inner, recovery) = core(VaultHandle::create(
             password,
             KdfParams::default(),
-            uuid(device_id)?,
             millis(now_ms)?,
         ))?;
         let out = Object::new();
@@ -209,22 +208,14 @@ impl WasmVault {
         Ok(out.into())
     }
 
-    pub fn unlock(bytes: &[u8], password: &str, device_id: &str) -> JsResult<WasmVault> {
-        let inner = core(VaultHandle::unlock(bytes, password, uuid(device_id)?))?;
+    pub fn unlock(bytes: &[u8], password: &str) -> JsResult<WasmVault> {
+        let inner = core(VaultHandle::unlock(bytes, password))?;
         Ok(WasmVault { inner })
     }
 
     #[wasm_bindgen(js_name = unlockWithRecovery)]
-    pub fn unlock_with_recovery(
-        bytes: &[u8],
-        recovery: &str,
-        device_id: &str,
-    ) -> JsResult<WasmVault> {
-        let inner = core(VaultHandle::unlock_with_recovery(
-            bytes,
-            recovery,
-            uuid(device_id)?,
-        ))?;
+    pub fn unlock_with_recovery(bytes: &[u8], recovery: &str) -> JsResult<WasmVault> {
+        let inner = core(VaultHandle::unlock_with_recovery(bytes, recovery))?;
         Ok(WasmVault { inner })
     }
 

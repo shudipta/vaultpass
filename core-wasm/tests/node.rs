@@ -8,7 +8,6 @@ use wasm_bindgen::convert::TryFromJsValue;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_test::*;
 
-const DEVICE: &str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 const PASSWORD: &str = "correct horse battery staple";
 
 fn get(o: &JsValue, k: &str) -> JsValue {
@@ -25,7 +24,7 @@ fn name_of(e: &JsValue) -> String {
 }
 
 fn created() -> (WasmVault, String) {
-    let r = WasmVault::create(PASSWORD, DEVICE, 1000.0).unwrap();
+    let r = WasmVault::create(PASSWORD, 1000.0).unwrap();
     let vault = WasmVault::try_from_js_value(get(&r, "vault")).ok().unwrap();
     (vault, get(&r, "recoveryKey").as_string().unwrap())
 }
@@ -45,7 +44,7 @@ fn create_unlock_js() {
         .unwrap();
     let bytes = v.to_bytes().unwrap();
     assert_eq!(bytes.length() > 0, true);
-    let u = WasmVault::unlock(&bytes.to_vec(), PASSWORD, DEVICE).unwrap();
+    let u = WasmVault::unlock(&bytes.to_vec(), PASSWORD).unwrap();
     let e = u.entry(&id).unwrap();
     assert_eq!(get(&e, "title").as_string().unwrap(), "Site");
     assert_eq!(get(&e, "password").as_string().unwrap(), "pw1");
@@ -60,7 +59,7 @@ fn create_unlock_js() {
     // Android apps are never offered to the extension.
     let m: Array = u.matches("android://pkg.name").unwrap().unchecked_into();
     assert_eq!(m.length(), 0);
-    let r = WasmVault::unlock_with_recovery(&bytes.to_vec(), &recovery, DEVICE).unwrap();
+    let r = WasmVault::unlock_with_recovery(&bytes.to_vec(), &recovery).unwrap();
     assert_eq!(r.key_id(), 1);
 }
 
@@ -68,11 +67,11 @@ fn create_unlock_js() {
 fn error_name_is_wrong_password() {
     let (v, _) = created();
     let bytes = v.to_bytes().unwrap().to_vec();
-    let err = WasmVault::unlock(&bytes, "wrong wrong wrong wrong", DEVICE)
+    let err = WasmVault::unlock(&bytes, "wrong wrong wrong wrong")
         .err()
         .unwrap();
     assert_eq!(name_of(&err), "WrongPassword");
-    let err = WasmVault::create("short", DEVICE, 0.0).err().unwrap();
+    let err = WasmVault::create("short", 0.0).err().unwrap();
     assert_eq!(name_of(&err), "WeakPassword");
     let err = v
         .entry("dddddddd-dddd-4ddd-8ddd-dddddddddddd")
@@ -87,7 +86,7 @@ fn error_name_is_wrong_password() {
 fn key_rotated_carries_remote_key_id() {
     let (mut a, _) = created();
     let bytes = a.to_bytes().unwrap().to_vec();
-    let mut b = WasmVault::unlock(&bytes, PASSWORD, DEVICE).unwrap();
+    let mut b = WasmVault::unlock(&bytes, PASSWORD).unwrap();
     let new_rec = b
         .change_password("another long passphrase here", 5.0)
         .unwrap();
@@ -109,13 +108,12 @@ fn vectors_v1_decode() {
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
         .collect();
-    let h = WasmVault::unlock(&file, v["password"].as_str().unwrap(), DEVICE).unwrap();
+    let h = WasmVault::unlock(&file, v["password"].as_str().unwrap()).unwrap();
     let expected: Value = serde_json::from_str(v["vault_json"].as_str().unwrap()).unwrap();
     let n = expected["entries"].as_object().map_or(0, |m| m.len());
     let all: Array = h.entries().unwrap().unchecked_into();
     assert_eq!(all.length() as usize, n);
-    let h2 = WasmVault::unlock_with_recovery(&file, v["recovery_key"].as_str().unwrap(), DEVICE)
-        .unwrap();
+    let h2 = WasmVault::unlock_with_recovery(&file, v["recovery_key"].as_str().unwrap()).unwrap();
     assert_eq!(h2.key_id(), 1);
 }
 
