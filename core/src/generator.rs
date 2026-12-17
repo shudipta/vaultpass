@@ -338,6 +338,28 @@ fn step_dirs(a: char, b: char) -> u64 {
     dirs
 }
 
+/// For each position `i`, the length of the longest substring starting at `i` that
+/// also starts at an earlier position (overlap allowed). O(n^2) time, O(n) memory.
+fn longest_repeats(chars: &[char]) -> Vec<usize> {
+    let n = chars.len();
+    let mut out = vec![0usize; n];
+    // prev[k] = common prefix length of the suffixes at k and i+1.
+    let mut prev = vec![0usize; n + 1];
+    let mut cur = vec![0usize; n + 1];
+    for i in (0..n).rev() {
+        for k in 0..i {
+            cur[k] = if chars[k] == chars[i] {
+                1 + prev[k + 1]
+            } else {
+                0
+            };
+        }
+        out[i] = cur[..i].iter().copied().max().unwrap_or(0);
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    out
+}
+
 /// Estimate entropy of an arbitrary password.
 ///
 /// Pool size: 26 per letter case present, 10 for digits, 33 for any other
@@ -350,7 +372,9 @@ fn step_dirs(a: char, b: char) -> u64 {
 /// common-passwords list (top 1000, Xato/SecLists, MIT). A matched span costs
 /// `log2(list size)` bits, +1 if it contained any uppercase, +1 if a leet
 /// substitution was needed. A 4-digit run 1900-2099 costs `log2(200)`. The
-/// cheapest segmentation is chosen by dynamic programming.
+/// substring of >= 3 chars that repeats an earlier span (e.g. the second half
+/// of `Password123!Password123!`) costs `log2(position) + 1`. The cheapest
+/// segmentation is chosen by dynamic programming.
 ///
 /// Penalties, applied only to characters not covered by a span: a run of n
 /// identical chars (n >= 3) loses `(n-1)` chars' worth of bits; a sequence of n
@@ -401,6 +425,8 @@ pub fn estimate_entropy_bits(password: &str) -> f64 {
         dict.get(buf.as_str()).copied()
     };
 
+    let repeats = longest_repeats(&chars);
+
     // best[i]: cheapest cost of the first i chars; from[i]: (start, is_span).
     let mut best = vec![f64::INFINITY; n + 1];
     let mut from = vec![(0usize, false); n + 1];
@@ -418,6 +444,15 @@ pub fn estimate_entropy_bits(password: &str) -> f64 {
             if (1900..=2099).contains(&year) && base + 200f64.log2() < best[i + 4] {
                 best[i + 4] = base + 200f64.log2();
                 from[i + 4] = (i, true);
+            }
+        }
+        if repeats[i] >= 3 {
+            let cost = base + (i as f64).log2() + 1.0;
+            for len in 3..=repeats[i] {
+                if cost < best[i + len] {
+                    best[i + len] = cost;
+                    from[i + len] = (i, true);
+                }
             }
         }
         for len in 3..=(*max_len).min(n - i) {

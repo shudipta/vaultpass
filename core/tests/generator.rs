@@ -269,13 +269,22 @@ fn random_mixed_password_passes_gate() {
     assert!(estimate_entropy_bits("x7#Kq9!vR2mZ") >= 50.0);
 }
 
+/// A 5-word EFF passphrase carries 5 x log2(7776) ~ 64.6 bits, so the estimate must
+/// clear the 50-bit master-password gate (repeated fragments may lower it below 80).
 #[test]
-fn default_passphrase_is_strong() {
-    for _ in 0..500 {
+fn default_passphrase_passes_master_gate() {
+    for _ in 0..1000 {
         let p = generate_passphrase(&PassphraseRule::default()).unwrap();
         let b = estimate_entropy_bits(&p);
-        assert_eq!(strength(b), Strength::Strong, "{} -> {b}", &*p);
+        assert!(b >= 50.0, "{} -> {b}", &*p);
     }
+}
+
+#[test]
+fn fixed_passphrase_passes_master_gate() {
+    // Five EFF-list words sharing no 3-char fragment.
+    let b = estimate_entropy_bits("lantern-pebble-walrus-granite-cobalt");
+    assert!(b >= 50.0, "lantern-pebble-walrus-granite-cobalt -> {b}");
 }
 
 #[test]
@@ -293,4 +302,10 @@ fn keyboard_walks_are_weak() {
         let b = estimate_entropy_bits(pw);
         assert!(b < 50.0, "{pw} -> {b}");
     }
+}
+
+#[test]
+fn repeated_halves_are_weak() {
+    let b = estimate_entropy_bits("Password123!Password123!");
+    assert!(b < 50.0, "Password123!Password123! -> {b}");
 }
