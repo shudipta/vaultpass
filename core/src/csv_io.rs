@@ -29,8 +29,9 @@ const REQUIRED: [&str; 4] = ["name", "url", "username", "password"];
 /// Parse a Chrome password export.
 ///
 /// A missing required header (`name`, `url`, `username`, `password`) or an unreadable
-/// header is an error; bad rows (wrong field count, malformed, empty password) are
-/// skipped and reported. Every entry gets a fresh random id and all its fields are
+/// header is an error; bad rows (missing a required column, malformed, empty
+/// password) are skipped and reported. Extra trailing fields are ignored and a
+/// missing `note` field reads as empty. Every entry gets a fresh random id and all its fields are
 /// stamped with one `clock.now(now_ms)` timestamp.
 pub fn import_chrome_csv(data: &str, clock: &mut HlcClock, now_ms: u64) -> Result<ImportReport> {
     let data = data.strip_prefix('\u{feff}').unwrap_or(data);
@@ -57,7 +58,8 @@ pub fn import_chrome_csv(data: &str, clock: &mut HlcClock, now_ms: u64) -> Resul
     }
     let [i_name, i_url, i_user, i_pass] = idx;
     let i_note = find("note");
-    let width = headers.len();
+    // A row must reach every required column; `note` is read only if present.
+    let width = i_name.max(i_url).max(i_user).max(i_pass) + 1;
 
     let mut report = ImportReport {
         entries: Vec::new(),
@@ -79,10 +81,11 @@ pub fn import_chrome_csv(data: &str, clock: &mut HlcClock, now_ms: u64) -> Resul
             }
         }
         row += 1;
-        if rec.len() != width {
-            report
-                .skipped
-                .push((row, format!("expected {width} fields, found {}", rec.len())));
+        if rec.len() < width {
+            report.skipped.push((
+                row,
+                format!("expected at least {width} fields, found {}", rec.len()),
+            ));
             continue;
         }
         let get = |i: usize| rec.get(i).unwrap_or("");

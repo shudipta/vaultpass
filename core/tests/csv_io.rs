@@ -164,3 +164,24 @@ fn export_excludes_deleted_and_is_sorted() {
     assert!(lines[1].starts_with("A,"));
     assert!(lines[2].starts_with("B,"));
 }
+
+#[test]
+fn extra_trailing_field_imports() {
+    let d = "name,url,username,password,note\nex.com,https://ex.com/,a,p1,n,\n";
+    let r = import_chrome_csv(d, &mut clock(), 1).unwrap();
+    assert!(r.skipped.is_empty(), "skipped: {:?}", r.skipped);
+    assert_eq!(r.entries.len(), 1);
+    let e = &r.entries[0];
+    assert_eq!(e.username.value, "a");
+    assert_eq!(e.password.value, "p1");
+    assert_eq!(e.notes.value, "n");
+}
+
+#[test]
+fn row_missing_only_optional_note_imports() {
+    let d = "name,url,username,password,note\nex.com,https://ex.com/,a,p1\n";
+    let r = import_chrome_csv(d, &mut clock(), 1).unwrap();
+    assert!(r.skipped.is_empty(), "skipped: {:?}", r.skipped);
+    assert_eq!(r.entries.len(), 1);
+    assert_eq!(r.entries[0].notes.value, "");
+}
