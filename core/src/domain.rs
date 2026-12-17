@@ -98,9 +98,24 @@ pub fn registrable_domain(url: &str) -> Option<String> {
 /// Live entries with a URL sharing the page's registrable domain: exact-host matches
 /// first, then by title (case-insensitive), then id.
 pub fn match_entries(vault: &Vault, page_url: &str) -> Vec<Match> {
-    let Some(page) = parse(page_url) else {
-        return Vec::new();
-    };
+    match parse(page_url) {
+        Some(page) => match_parsed(vault, &page),
+        None => Vec::new(),
+    }
+}
+
+/// Like [`match_entries`], but never matches an `android:` page: for web clients,
+/// which must never be offered Android-app credentials. The scheme is checked after
+/// URL parsing, which strips tabs, newlines and leading control characters (so
+/// `"and\troid://..."` is still an android URL).
+pub fn match_web_entries(vault: &Vault, page_url: &str) -> Vec<Match> {
+    match parse(page_url) {
+        Some(page) if !page.key.starts_with("android:") => match_parsed(vault, &page),
+        _ => Vec::new(),
+    }
+}
+
+fn match_parsed(vault: &Vault, page: &Parsed) -> Vec<Match> {
     let mut out: Vec<(&Entry, Match)> = Vec::new();
     for entry in vault.entries.values() {
         let mut matched = false;

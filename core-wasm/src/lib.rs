@@ -314,17 +314,9 @@ impl WasmVault {
     }
 
     /// Entries for a page URL. Returns `[]` for `android:` URLs (never offered to
-    /// the extension).
+    /// the extension); core checks the scheme after URL parsing.
     pub fn matches(&self, url: &str) -> JsResult<JsValue> {
-        let scheme_android = url
-            .trim_start()
-            .get(..8)
-            .is_some_and(|p| p.eq_ignore_ascii_case("android:"));
-        let views = if scheme_android {
-            Vec::new()
-        } else {
-            self.inner.matches(url)
-        };
+        let views = self.inner.matches_web(url);
         let v: Vec<EntryOut> = views.iter().map(EntryOut::from).collect();
         to_js(&v)
     }

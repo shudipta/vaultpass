@@ -17,7 +17,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::{KdfParams, Key32, RecoveryKey};
 use crate::csv_io;
-use crate::domain::{match_entries, registrable_domain};
+use crate::domain::{match_entries, match_web_entries, registrable_domain, Match};
 use crate::error::{Result, VpError};
 use crate::format::{self, Header};
 use crate::generator::{estimate_entropy_bits, GenRule};
@@ -516,8 +516,20 @@ impl VaultHandle {
     }
 
     /// Live entries for a page URL, exact-host matches first (see [`match_entries`]).
+    /// Matches `android://<package>` URLs too (for the Android app).
     pub fn matches(&self, url: &str) -> Vec<EntryView> {
-        match_entries(&self.vault, url)
+        self.views(match_entries(&self.vault, url))
+    }
+
+    /// Like [`VaultHandle::matches`], but returns nothing for `android:` URLs (checked
+    /// after parsing; see [`match_web_entries`]). For the browser extension, which
+    /// must never be offered Android-app credentials.
+    pub fn matches_web(&self, url: &str) -> Vec<EntryView> {
+        self.views(match_web_entries(&self.vault, url))
+    }
+
+    fn views(&self, matches: Vec<Match>) -> Vec<EntryView> {
+        matches
             .into_iter()
             .filter_map(|m| self.vault.entries.get(&m.id).map(EntryView::of))
             .collect()

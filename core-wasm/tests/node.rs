@@ -166,3 +166,28 @@ fn rules_csv_and_report_shape() {
     }
     assert!(v.export_csv().as_string().unwrap().contains("a.com"));
 }
+
+#[wasm_bindgen_test]
+fn matches_never_offers_android_entries() {
+    let (mut v, _) = created();
+    v.add_entry(
+        js(
+            serde_json::json!({"title":"Bank app","urls":["android://x@com.bank/"],
+            "username":"me","password":"pw1","notes":""}),
+        ),
+        2000.0,
+    )
+    .unwrap();
+    // URL parsing strips tabs, newlines and leading C0 controls, so raw-prefix checks
+    // are not enough: these all parse as android://x@com.bank/.
+    for url in [
+        "android://x@com.bank/",
+        "ANDROID://x@com.bank/",
+        "and\troid://x@com.bank/",
+        "\u{1}android://x@com.bank/",
+        "andr\noid://x@com.bank/",
+    ] {
+        let m: Array = v.matches(url).unwrap().unchecked_into();
+        assert_eq!(m.length(), 0, "{url:?} offered an android entry");
+    }
+}

@@ -653,3 +653,31 @@ fn device_rollback_does_not_lose_edit() {
     assert_eq!(peer.entry(id).unwrap().notes, "Z");
     assert!(peer.entry(id).unwrap().has_conflicts);
 }
+
+#[test]
+fn matches_web_never_offers_android_entries() {
+    let mut h = fresh();
+    h.add_entry(
+        new_entry("Bank app", "android://x@com.bank/", "me", "pw"),
+        T0,
+    );
+    let web = h.add_entry(new_entry("Bank", "https://bank.com", "me", "pw"), T0);
+    // The Android app path still matches app credentials.
+    assert_eq!(h.matches("android://x@com.bank/").len(), 1);
+    // URL parsing strips tabs, newlines and leading C0 controls, so the scheme is
+    // checked after parsing.
+    for url in [
+        "android://x@com.bank/",
+        "and\troid://x@com.bank/",
+        "\u{1}android://x@com.bank/",
+        "andr\noid://x@com.bank/",
+    ] {
+        assert!(
+            h.matches_web(url).is_empty(),
+            "{url:?} offered an android entry"
+        );
+    }
+    let m = h.matches_web("https://www.bank.com/login");
+    assert_eq!(m.len(), 1);
+    assert_eq!(m[0].id, web);
+}
