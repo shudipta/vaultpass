@@ -190,7 +190,7 @@ impl PassphraseRule {
     }
 }
 
-/// The embedded EFF large wordlist (7776 words).
+/// The embedded EFF large wordlist (7776 words; CC BY 3.0 US, see `NOTICE`).
 pub fn wordlist() -> Vec<&'static str> {
     WORDLIST_RAW.lines().filter(|l| !l.is_empty()).collect()
 }
