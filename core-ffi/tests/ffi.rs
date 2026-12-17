@@ -132,9 +132,10 @@ fn ffi_csv_rules_generator() {
     assert_eq!(default_passphrase_rule().words, 5);
 }
 
-#[test]
-fn ffi_vectors_v1_decode() {
-    let v: Value = serde_json::from_str(include_str!("../../core/tests/vectors/v1.json")).unwrap();
+/// Unlock a frozen vector by password (stored NFD) and by recovery key, and check the
+/// decrypted content.
+fn check_vector(json: &str, key_id: u32) {
+    let v: Value = serde_json::from_str(json).unwrap();
     let hex = v["file_hex"].as_str().unwrap();
     let file: Vec<u8> = (0..hex.len())
         .step_by(2)
@@ -150,12 +151,12 @@ fn ffi_vectors_v1_decode() {
     let by_recovery =
         FfiVault::unlock_with_recovery(file, v["recovery_key"].as_str().unwrap().into()).unwrap();
     for h in [&by_password, &by_recovery] {
-        // The vector's header carries vault id aaaaaaaa-... (16 x 0xaa) and key id 1.
+        // The vector's header carries vault id aaaaaaaa-... (16 x 0xaa).
         assert_eq!(
             h.vault_id().unwrap(),
             "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
         );
-        assert_eq!(h.key_id().unwrap(), 1);
+        assert_eq!(h.key_id().unwrap(), key_id);
         let all = h.entries().unwrap();
         assert_eq!(all.len(), entries.len());
         for (id, e) in entries {
@@ -173,12 +174,17 @@ fn ffi_vectors_v1_decode() {
             assert_eq!(got.password, text(&e["password"]));
             assert_eq!(got.notes, text(&e["notes"]));
             let conflicts = e["conflicts"].as_array().unwrap();
-            assert!(!conflicts.is_empty());
             assert_eq!(got.has_conflicts, !conflicts.is_empty());
             assert_eq!(
                 usize::from(got.password_history_len),
                 e["password_history"].as_array().unwrap().len()
             );
+        }
+        // Soft-deleted entries stay hidden.
+        let deleted = expected["deleted"].as_object().unwrap();
+        assert!(!deleted.is_empty());
+        for id in deleted.keys() {
+            assert!(matches!(h.entry(id.clone()), Err(FfiError::NotFound)));
         }
         let rule = &expected["site_rules"]["example.com"]["rule"];
         assert_eq!(
@@ -186,4 +192,14 @@ fn ffi_vectors_v1_decode() {
             rule["length"].as_u64().unwrap()
         );
     }
+}
+
+#[test]
+fn ffi_vectors_v1_decode() {
+    check_vector(include_str!("../../core/tests/vectors/v1.json"), 1);
+}
+
+#[test]
+fn ffi_vectors_v1_rotated_decode() {
+    check_vector(include_str!("../../core/tests/vectors/v1_rotated.json"), 2);
 }

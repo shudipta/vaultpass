@@ -100,21 +100,77 @@ fn key_rotated_carries_remote_key_id() {
     assert_eq!(a.key_id(), 2);
 }
 
-#[wasm_bindgen_test]
-fn vectors_v1_decode() {
-    let v: Value = serde_json::from_str(include_str!("../../core/tests/vectors/v1.json")).unwrap();
+/// Unlock a frozen vector by password (stored NFD, so this goes through core's NFC
+/// normalization) and by recovery key, and check the decrypted content.
+fn check_vector(json: &str, key_id: u32) {
+    let v: Value = serde_json::from_str(json).unwrap();
     let hex = v["file_hex"].as_str().unwrap();
     let file: Vec<u8> = (0..hex.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
         .collect();
-    let h = WasmVault::unlock(&file, v["password"].as_str().unwrap()).unwrap();
     let expected: Value = serde_json::from_str(v["vault_json"].as_str().unwrap()).unwrap();
-    let n = expected["entries"].as_object().map_or(0, |m| m.len());
-    let all: Array = h.entries().unwrap().unchecked_into();
-    assert_eq!(all.length() as usize, n);
-    let h2 = WasmVault::unlock_with_recovery(&file, v["recovery_key"].as_str().unwrap()).unwrap();
-    assert_eq!(h2.key_id(), 1);
+    let entries = expected["entries"].as_object().unwrap();
+    let deleted = expected["deleted"].as_object().unwrap();
+    assert!(!entries.is_empty() && !deleted.is_empty());
+    let text = |f: &Value| f["value"].as_str().unwrap().to_owned();
+
+    let by_password = WasmVault::unlock(&file, v["password"].as_str().unwrap()).unwrap();
+    let by_recovery =
+        WasmVault::unlock_with_recovery(&file, v["recovery_key"].as_str().unwrap()).unwrap();
+    for h in [&by_password, &by_recovery] {
+        assert_eq!(h.key_id(), key_id);
+        assert_eq!(h.vault_id(), "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+        let all: Array = h.entries().unwrap().unchecked_into();
+        assert_eq!(all.length() as usize, entries.len());
+        for (id, e) in entries {
+            let got = h.entry(id).unwrap();
+            assert_eq!(get(&got, "id").as_string().unwrap(), *id);
+            assert_eq!(get(&got, "title").as_string().unwrap(), text(&e["title"]));
+            assert_eq!(
+                get(&got, "username").as_string().unwrap(),
+                text(&e["username"])
+            );
+            assert_eq!(
+                get(&got, "password").as_string().unwrap(),
+                text(&e["password"])
+            );
+            assert_eq!(get(&got, "notes").as_string().unwrap(), text(&e["notes"]));
+            let urls: Array = get(&got, "urls").unchecked_into();
+            let want = e["urls"]["value"].as_array().unwrap();
+            assert_eq!(urls.length() as usize, want.len());
+            for (k, u) in want.iter().enumerate() {
+                assert_eq!(urls.get(k as u32).as_string().unwrap(), u.as_str().unwrap());
+            }
+            let conflicts = !e["conflicts"].as_array().unwrap().is_empty();
+            assert_eq!(get(&got, "hasConflicts").as_bool(), Some(conflicts));
+            assert_eq!(
+                get(&got, "passwordHistoryLen").as_f64().unwrap() as usize,
+                e["password_history"].as_array().unwrap().len()
+            );
+        }
+        // Soft-deleted entries stay hidden.
+        for id in deleted.keys() {
+            assert_eq!(name_of(&h.entry(id).err().unwrap()), "NotFound");
+        }
+        let rule = h.site_rule("example.com").unwrap();
+        assert_eq!(
+            get(&rule, "length").as_f64().unwrap() as u64,
+            expected["site_rules"]["example.com"]["rule"]["length"]
+                .as_u64()
+                .unwrap()
+        );
+    }
+}
+
+#[wasm_bindgen_test]
+fn vectors_v1_decode() {
+    check_vector(include_str!("../../core/tests/vectors/v1.json"), 1);
+}
+
+#[wasm_bindgen_test]
+fn vectors_v1_rotated_decode() {
+    check_vector(include_str!("../../core/tests/vectors/v1_rotated.json"), 2);
 }
 
 #[wasm_bindgen_test]

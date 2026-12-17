@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
 use proptest::prelude::*;
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
-use vaultpass_core::crypto::{KdfParams, Key32, RecoveryKey};
+use vaultpass_core::crypto::{derive_kek, KdfParams, Key32, RecoveryKey};
 use vaultpass_core::format::{
     decode_body, encode, encode_deterministic, read_header, unwrap_vk_password, unwrap_vk_recovery,
     Header,
@@ -74,6 +75,21 @@ fn sample_vault() -> Vault {
         },
     );
     v.tombstones.insert(gone, Tombstone { hlc: h2, seen });
+    // A soft-deleted entry, hidden by a tombstone that covers it.
+    let dead_id = uuid(0xe3);
+    let dead = Entry {
+        id: dead_id,
+        title: Field::new("Old site".to_string(), h1),
+        urls: Field::new(vec!["https://old.example".to_string()], h1),
+        username: Field::new("bob".to_string(), h1),
+        password: Field::new("old-secret".to_string(), h1),
+        notes: Field::new(String::new(), h1),
+        created_at_ms: 1_700_000_000_000,
+        password_history: vec![],
+        conflicts: vec![],
+    };
+    v.tombstones.insert(dead_id, Tombstone::new(&dead, h2));
+    v.deleted.insert(dead_id, dead);
     v
 }
 
@@ -249,12 +265,20 @@ fn valid_file() -> &'static Vec<u8> {
     })
 }
 
+/// Vector password: non-ASCII, stored in NFD in the JSON (`e` + U+0301), so the
+/// known-answer KEK pins NFC normalization in `derive_kek`.
+const VECTOR_PW_NFC: &str = "correct horse battery staple caf\u{e9}";
+const ROTATED_PW_NFC: &str = "rotated horse battery staple na\u{ef}ve";
+
 #[derive(serde::Deserialize)]
 struct Vectors {
     password: String,
     recovery_key: String,
     salt_hex: String,
     kdf: KdfParams,
+    key_id: u32,
+    kek_hex: String,
+    recovery_kek_hex: String,
     vk_hex: String,
     nonce_hex: String,
     vault_json: String,
@@ -265,20 +289,25 @@ fn unhex(s: &str) -> Vec<u8> {
     data_encoding::HEXLOWER.decode(s.as_bytes()).unwrap()
 }
 
-fn vectors_path() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/v1.json")
+fn vectors_path(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/vectors")
+        .join(name)
 }
 
-#[test]
-fn vectors_v1_match() {
+fn check_vectors(name: &str, key_id: u32) {
     let v: Vectors =
-        serde_json::from_str(&std::fs::read_to_string(vectors_path()).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(vectors_path(name)).unwrap()).unwrap();
     let file = unhex(&v.file_hex);
     let header = read_header(&file).unwrap();
+    assert_eq!(header.key_id, key_id);
+    assert_eq!(v.key_id, key_id);
+    assert_eq!(header.vault_id, uuid(0xaa));
     assert_eq!(header.kdf, v.kdf);
     assert_eq!(header.salt.to_vec(), unhex(&v.salt_hex));
     let vk = Key32::from_bytes(&unhex(&v.vk_hex).try_into().unwrap());
     let expected: Vault = serde_json::from_str(&v.vault_json).unwrap();
+    assert!(!expected.deleted.is_empty(), "vector must cover `deleted`");
 
     let nonce: [u8; 24] = unhex(&v.nonce_hex).try_into().unwrap();
     assert_eq!(
@@ -287,39 +316,107 @@ fn vectors_v1_match() {
     );
     assert_eq!(decode_body(&file, &vk).unwrap(), expected);
 
+    // Known-answer KEKs. The stored password is NFD; derive_kek must normalize it to
+    // NFC, so both forms give the same KEK.
+    let nfc: String = v.password.nfc().collect();
+    assert_ne!(v.password, nfc, "vector password must be stored non-NFC");
+    let kek = unhex(&v.kek_hex);
+    assert_eq!(
+        derive_kek(&v.password, &header.salt, &header.kdf)
+            .unwrap()
+            .as_bytes()
+            .to_vec(),
+        kek
+    );
+    assert_eq!(
+        derive_kek(&nfc, &header.salt, &header.kdf)
+            .unwrap()
+            .as_bytes()
+            .to_vec(),
+        kek
+    );
+    let rk = RecoveryKey::parse(&v.recovery_key).unwrap();
+    assert_eq!(
+        rk.to_kek().unwrap().as_bytes().to_vec(),
+        unhex(&v.recovery_kek_hex)
+    );
+
     let vk_pw = unwrap_vk_password(&header, &v.password).unwrap();
     assert_eq!(vk_pw.as_bytes(), vk.as_bytes());
-    let rk = RecoveryKey::parse(&v.recovery_key).unwrap();
     let vk_rk = unwrap_vk_recovery(&header, &rk).unwrap();
     assert_eq!(vk_rk.as_bytes(), vk.as_bytes());
 }
 
-/// Run once with `cargo test generate_vectors -- --ignored` to (re)write v1.json.
 #[test]
-#[ignore]
-fn generate_vectors() {
-    let vk = Key32::from_bytes(&[0x42; 32]);
+fn vectors_v1_match() {
+    check_vectors("v1.json", 1);
+}
+
+/// The same vault after a password change: key id 2, new salt, key and passwords.
+#[test]
+fn vectors_v1_rotated_match() {
+    check_vectors("v1_rotated.json", 2);
+}
+
+fn write_vectors(
+    name: &str,
+    password_nfc: &str,
+    key_id: u32,
+    salt: [u8; 16],
+    vk: [u8; 32],
+    nonce: [u8; 24],
+) {
+    let vk = Key32::from_bytes(&vk);
     let rk = RecoveryKey::generate().unwrap();
-    let salt = [0x11u8; 16];
-    let header = Header::create(PW, KdfParams::default(), salt, uuid(0xaa), 1, &vk, &rk).unwrap();
+    let password: String = password_nfc.nfd().collect();
+    let kdf = KdfParams::default();
+    let header = Header::create(&password, kdf, salt, uuid(0xaa), key_id, &vk, &rk).unwrap();
     let vault = sample_vault();
-    let nonce = [0x24u8; 24];
     let file = encode_deterministic(&header, &vk, &vault, nonce).unwrap();
+    let kek = derive_kek(&password, &salt, &kdf).unwrap();
     let hex = |b: &[u8]| data_encoding::HEXLOWER.encode(b);
     let out = serde_json::json!({
-        "password": PW,
+        "password": password,
         "recovery_key": rk.as_str(),
         "salt_hex": hex(&salt),
         "kdf": header.kdf,
+        "key_id": key_id,
+        "kek_hex": hex(kek.as_bytes()),
+        "recovery_kek_hex": hex(rk.to_kek().unwrap().as_bytes()),
         "vk_hex": hex(vk.as_bytes()),
         "nonce_hex": hex(&nonce),
         "vault_json": serde_json::to_string(&vault).unwrap(),
         "file_hex": hex(&file),
     });
-    std::fs::create_dir_all(vectors_path().parent().unwrap()).unwrap();
+    std::fs::create_dir_all(vectors_path(name).parent().unwrap()).unwrap();
     std::fs::write(
-        vectors_path(),
+        vectors_path(name),
         serde_json::to_string_pretty(&out).unwrap() + "\n",
     )
     .unwrap();
+}
+
+/// Run once with `cargo test -p vaultpass-core --test format generate_vectors --
+/// --ignored` to (re)write v1.json and v1_rotated.json.
+#[test]
+#[ignore]
+fn generate_vectors() {
+    write_vectors(
+        "v1.json",
+        VECTOR_PW_NFC,
+        1,
+        [0x11; 16],
+        [0x42; 32],
+        [0x24; 24],
+    );
+    // As change_password would produce: same vault id and KDF, key id + 1, new salt,
+    // vault key, password and recovery key.
+    write_vectors(
+        "v1_rotated.json",
+        ROTATED_PW_NFC,
+        2,
+        [0x22; 16],
+        [0x43; 32],
+        [0x25; 24],
+    );
 }
